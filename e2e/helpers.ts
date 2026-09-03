@@ -42,7 +42,24 @@ export async function panelName(page: Page): Promise<string | null> {
 
 /**
  * @description Selects a star via the header search: fills the query,
- * waits out the 120 ms debounce, clicks the last matching dropdown row.
+ * waits out the 120 ms debounce, clicks the matching dropdown row.
+ *
+ * The row lookup is SCOPED to the search dropdown
+ * (`[data-testid="star-search-dropdown"]`), and that scoping is
+ * load-bearing (issue #30). This used to match `rowPattern` across the
+ * whole page and click `.last()`, which silently clicked the WRONG
+ * element whenever any other on-screen text matched: with an
+ * AnomalyPanel already open, the Gaia PHOTOMETRIC VARIABILITY row cites
+ * "Tabby's Star" as an example of an unflagged variable, so
+ * `searchPick(page, 'KIC8462852', /Tabby/i)` clicked that paragraph
+ * instead of the search result. No selection happened, the panel kept
+ * showing the previous star, and the calling spec failed 20 s later
+ * somewhere unrelated to the click.
+ *
+ * Scoped this way, `.first()` is correct: the dropdown lists one row per
+ * star, and the `hasNot: input` filter still excludes the input itself.
+ * Do NOT widen this back to a page-level `getByText` — any future copy
+ * mentioning a star name would silently break these specs again.
  * @param page Playwright page.
  * @param query Text to type into the search box.
  * @param rowPattern Pattern identifying the dropdown row to click.
@@ -51,7 +68,9 @@ export async function searchPick(page: Page, query: string, rowPattern: RegExp):
   const search = page.locator('input[placeholder^="Search star"]')
   await search.fill(query)
   await page.waitForTimeout(500)
-  await page.getByText(rowPattern).filter({ hasNot: page.locator('input') }).last().click()
+  const dropdown = page.locator('[data-testid="star-search-dropdown"]')
+  await dropdown.waitFor({ timeout: 10_000 })
+  await dropdown.getByText(rowPattern).filter({ hasNot: page.locator('input') }).first().click()
 }
 
 /**

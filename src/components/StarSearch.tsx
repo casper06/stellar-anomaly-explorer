@@ -337,6 +337,13 @@ export default function StarSearch() {
       />
       {showDropdown && (
         <div
+          // Stable hook for the E2E suite's `searchPick` helper. The
+          // dropdown is otherwise an unlabeled <div>, so tests had to
+          // match rows by text across the WHOLE page — which collided
+          // with panel copy that happens to mention a star by name
+          // (the Gaia NOT_FLAGGED row cites "Tabby's Star" as an
+          // example). See issue #30.
+          data-testid="star-search-dropdown"
           style={{
             position: 'absolute',
             top: 'calc(100% + 4px)',
