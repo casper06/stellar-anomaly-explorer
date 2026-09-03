@@ -1,16 +1,38 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 /**
  * @description In-app interactive tutorial: a slide-based walkthrough of
  * how to read and use the explorer, launched from a HUD header button.
  * Deeper than the first-run <Onboarding /> overlay (which only covers
  * basic controls): this explains what the DATASETS are, what the
- * numbers and badges mean, and how the analysis tools work. Never
- * auto-opens — it is skippable at any point (Esc, backdrop, SKIP) and
- * re-openable forever from the same button.
+ * numbers and badges mean, and how the analysis tools work. It is
+ * skippable at any point (Esc, backdrop, SKIP) and re-openable forever
+ * from the same button.
+ *
+ * Auto-opens ONCE, on the first visit where it hasn't been seen yet
+ * (issue #25: the content existed but nobody found the "? TUTORIAL"
+ * button). Two rules keep that from being obnoxious:
+ *   - It never stacks on <Onboarding />. The tutorial is a z-index-200
+ *     modal and Onboarding is 100, so showing both would bury the
+ *     welcome screen under a 10-slide walkthrough. The `autoOpen` prop
+ *     is what HUD uses to sequence them: Onboarding first, tutorial
+ *     immediately after it is dismissed.
+ *   - Dismissal is persisted under TUTORIAL_KEY on CLOSE, not on mount
+ *     — mirroring Onboarding's semantics, so a first-time user who
+ *     reloads without dismissing still gets it next time.
  */
+
+/**
+ * @description LocalStorage key recording that the user has seen (and
+ * dismissed) the tutorial at least once. Deliberately SEPARATE from
+ * HUD's `sae:onboarded:v1` rather than a second value on that key: the
+ * two overlays are versioned independently, so bumping one to `v2`
+ * must not silently re-trigger the other. Exported so the E2E suite can
+ * seed it without hardcoding the string.
+ */
+export const TUTORIAL_KEY = 'sae:tutorial-seen:v1'
 
 /** @description One tutorial slide: heading plus rendered body. */
 interface Slide {
@@ -417,17 +439,52 @@ const SLIDES: Slide[] = [
  * full-screen modal above the HUD. Esc / backdrop / SKIP dismiss it at
  * any slide; ←/→ navigate; state resets to slide 0 on every open so a
  * re-open always starts from the top.
+ * @param autoOpen When true, the tutorial may open itself once (issue
+ * #25). HUD passes true only when <Onboarding /> is not on screen, so
+ * the two overlays never stack. Whether it ACTUALLY opens is still
+ * gated on `TUTORIAL_KEY` being unset, so it fires at most once per
+ * browser.
  * @returns The launcher button and, while open, the tutorial overlay.
  */
-export default function TutorialLauncher() {
+export default function TutorialLauncher({ autoOpen = false }: { autoOpen?: boolean } = {}) {
   const [open, setOpen] = useState(false)
   const [slide, setSlide] = useState(0)
+  // Guards against re-opening within one session after the user closes
+  // it: `close` writes TUTORIAL_KEY, but a re-render racing that write
+  // (or a storage throw in private mode) must not re-trigger the effect.
+  const autoOpenedRef = useRef(false)
 
   const openTutorial = useCallback(() => {
     setSlide(0)
     setOpen(true)
   }, [])
-  const close = useCallback(() => setOpen(false), [])
+
+  const close = useCallback(() => {
+    setOpen(false)
+    // Persist on CLOSE, not on mount — same rule as Onboarding, so a
+    // first-time user who reloads mid-tutorial still gets it next time.
+    // Every dismissal path (Esc, backdrop, SKIP, the final button)
+    // routes through here, so one write covers all of them.
+    try { localStorage.setItem(TUTORIAL_KEY, '1') } catch { /* private mode — skip persistence */ }
+  }, [])
+
+  // First-visit auto-open (issue #25). Runs when HUD says the coast is
+  // clear (Onboarding dismissed or never needed). An existing user —
+  // ONBOARDING_KEY already set from a previous visit, TUTORIAL_KEY never
+  // set — satisfies this on their next load with no special case.
+  useEffect(() => {
+    if (!autoOpen || autoOpenedRef.current) return
+    try {
+      if (localStorage.getItem(TUTORIAL_KEY)) return
+    } catch {
+      // localStorage unavailable (private mode): don't auto-open, since
+      // we'd have no way to remember the dismissal and would reopen on
+      // every navigation.
+      return
+    }
+    autoOpenedRef.current = true
+    openTutorial()
+  }, [autoOpen, openTutorial])
 
   // Keyboard: Esc closes, arrows navigate. Bound only while open.
   useEffect(() => {

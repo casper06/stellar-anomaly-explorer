@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore, type Star } from '@/lib/store'
 import { KNOWN_ANOMALIES } from '@/lib/starCatalog'
 import { ALL_QUADRANT_IDS, quadrantCenter } from '@/lib/quadrants'
@@ -72,29 +72,44 @@ const ONBOARDING_STEPS = [
  * @description Full-screen onboarding overlay shown only the first time the user opens the
  * app. Persists dismissal in localStorage under ONBOARDING_KEY. Renders four
  * animated step cards that fade in sequentially.
+ * @param onResolved Called once this overlay is out of the way — either
+ * because it was never needed (already onboarded / storage unavailable)
+ * or because the user just dismissed it. HUD uses this to sequence the
+ * tutorial's first-visit auto-open so the two modals never stack
+ * (issue #25).
  */
-function Onboarding() {
+function Onboarding({ onResolved }: { onResolved: () => void }) {
   const [visible, setVisible] = useState(false)
   const [closing, setClosing] = useState(false)
 
   useEffect(() => {
     try {
       if (!localStorage.getItem(ONBOARDING_KEY)) setVisible(true)
+      else onResolved()
     } catch {
       // localStorage may throw in private mode — fall through and skip the overlay
+      onResolved()
     }
-  }, [])
+  }, [onResolved])
 
   function dismiss() {
     setClosing(true)
     try { localStorage.setItem(ONBOARDING_KEY, '1') } catch {}
     setTimeout(() => setVisible(false), 350)
+    // Hand off immediately rather than after the 350 ms fade: the
+    // tutorial's own fade-in then overlaps the tail of this one, which
+    // reads as one continuous first-run sequence instead of a blank beat.
+    onResolved()
   }
 
   if (!visible) return null
 
   return (
     <div
+      // Stable hook for the first-run E2E spec. Matching this overlay by
+      // its copy ("WELCOME TO") would be the brittle pattern issue #30
+      // was caused by, so it gets an explicit testid instead.
+      data-testid="onboarding-overlay"
       style={{
         position: 'fixed',
         inset: 0,
@@ -185,6 +200,13 @@ function Onboarding() {
 }
 
 export default function HUD() {
+  // First-run sequencing (issue #25): flips true once <Onboarding /> is
+  // out of the way, which is the tutorial's cue that it may auto-open.
+  // `useCallback` keeps the identity stable so Onboarding's mount effect
+  // doesn't re-run.
+  const [onboardingResolved, setOnboardingResolved] = useState(false)
+  const handleOnboardingResolved = useCallback(() => setOnboardingResolved(true), [])
+
   const {
     mode,
     selectedStar,
@@ -412,7 +434,7 @@ export default function HUD() {
         fontFamily: 'JetBrains Mono, monospace',
       }}
     >
-      <Onboarding />
+      <Onboarding onResolved={handleOnboardingResolved} />
       {/* Header */}
       <div
         style={{
@@ -435,7 +457,7 @@ export default function HUD() {
               </div>
             </div>
             <StarSearch />
-            <TutorialLauncher />
+            <TutorialLauncher autoOpen={onboardingResolved} />
           </div>
           <div style={{ textAlign: 'right' }}>
             <div style={{ fontSize: 9, color: 'rgba(255,255,255,0.4)', letterSpacing: 1 }}>

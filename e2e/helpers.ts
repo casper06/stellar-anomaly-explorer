@@ -14,7 +14,14 @@ import { expect, type Page } from '@playwright/test'
  */
 export async function openAppWithCatalog(page: Page): Promise<void> {
   await page.addInitScript(() => {
-    try { localStorage.setItem('sae:onboarded:v1', '1') } catch { /* ignore */ }
+    try {
+      localStorage.setItem('sae:onboarded:v1', '1')
+      // Suppress the tutorial's first-visit auto-open (issue #25). It is a
+      // z-index-200 modal, so without this every spec below would be
+      // driving the app through a full-screen overlay. `first-run-overlays.spec.ts`
+      // deliberately does NOT use this helper — it needs the real first-run state.
+      localStorage.setItem('sae:tutorial-seen:v1', '1')
+    } catch { /* ignore */ }
   })
   await page.goto('/', { waitUntil: 'domcontentloaded' })
   const search = page.locator('input[placeholder^="Search star"]')
