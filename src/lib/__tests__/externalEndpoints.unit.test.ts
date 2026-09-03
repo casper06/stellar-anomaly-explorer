@@ -109,6 +109,48 @@ describe('mastConeSearchUrl', () => {
     const q = param(mastConeSearchUrl(174.32, -4.67), 'QUERY')
     assert.match(q, /CIRCLE\('ICRS', 174\.32, -4\.67, 0\.001\)/)
   })
+
+  // ── Issue #34 regression ────────────────────────────────────────────
+  // This is the one place in this file where CLAUSE ORDER is asserted,
+  // and it is deliberate. MAST's ADQL translator returns HTTP 400
+  // ("Exception translating ADQL: Unexpected issue translating
+  // non-geometry section of WHERE constraints: null") when a multi-value
+  // predicate — `IN (…)` or a parenthesized `OR` — precedes the
+  // `CONTAINS(…)=1` term. Measured live 2026-09-02: `IN` before geometry
+  // 400s even with a SINGLE value, while geometry-first returns 200, and
+  // `IN` with no geometry at all is fine. So the ordering below is a real
+  // upstream contract, not cosmetic formatting.
+  //
+  // Deliberately a STRING-ORDER assertion despite this file's usual
+  // "semantics not blobs" rule: here the byte order IS the semantics.
+  it('puts the geometry predicate FIRST in the WHERE clause (issue #34)', () => {
+    const q = param(mastConeSearchUrl(169.4827, 2.619), 'QUERY')
+    const whereIdx = q.indexOf('WHERE ')
+    const geomIdx = q.indexOf('CONTAINS(')
+    const inIdx = q.indexOf('obs_collection IN')
+    const typeIdx = q.indexOf("dataproduct_type='timeseries'")
+
+    assert.ok(whereIdx >= 0 && geomIdx >= 0 && inIdx >= 0 && typeIdx >= 0, 'all clauses present')
+    assert.equal(
+      q.slice(whereIdx + 'WHERE '.length, geomIdx).trim(),
+      '',
+      'CONTAINS(...) must be the very first term after WHERE — a filter placed ' +
+        'before it makes MAST reject the whole query with HTTP 400 (issue #34)',
+    )
+    assert.ok(geomIdx < inIdx, "geometry must precede the obs_collection IN (...) filter")
+    assert.ok(geomIdx < typeIdx, 'geometry must precede the dataproduct_type filter')
+  })
+
+  it('does not reintroduce a leading OR-form collection filter (issue #34)', () => {
+    const q = param(mastConeSearchUrl(169.4827, 2.619), 'QUERY')
+    // The `OR` rewrite is the tempting "fix" for the 400 and fails the
+    // same way when it leads; make sure nobody swaps it back in.
+    assert.doesNotMatch(
+      q,
+      /WHERE\s*\(/,
+      'a parenthesized OR group leading the WHERE clause 400s exactly like IN (...)',
+    )
+  })
 })
 
 describe('resolveSegmentDownloadUrl', () => {

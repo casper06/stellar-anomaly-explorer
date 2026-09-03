@@ -1,5 +1,5 @@
 /**
- * @description External-dependency health check. Probes the EIGHT
+ * @description External-dependency health check. Probes the NINE
  * external contracts the app relies on, using the EXACT endpoint
  * constants and URL builders the production API routes use (imported
  * from `src/lib/externalEndpoints.ts`), so a contract change at any
@@ -8,9 +8,9 @@
  *
  * Run with `npm run test:external-health`. This hits the live network and
  * is intentionally NOT part of `npm test` (which must stay offline and
- * fast). Exit code 0 = all eight healthy; 1 = one or more failed.
+ * fast). Exit code 0 = all nine healthy; 1 = one or more failed.
  *
- * The eight checks:
+ * The nine checks:
  *   1. VizieR (Hipparcos catalog)              — /api/stars
  *   2. NASA Exoplanet Archive KOI (Kepler)     — /api/koi
  *   3. NASA Exoplanet Archive TOI (TESS)       — /api/toi
@@ -32,6 +32,12 @@
  *      reads by name. Crucially it detects the C1 outage mode — an
  *      HTTP-200 body that is HTML/BINARY2/anything-but-tabular-VOTable —
  *      by requiring the parsed row, not by trusting the status code.
+ *   9. MAST cone-search ADQL translation      — /api/lightcurve
+ *      (on-demand path). Added after issue #34: the position-based
+ *      rescue query had no probe, and MAST's translator was rejecting
+ *      it with HTTP 400 (a multi-value `IN (…)` before the geometry
+ *      term) while every on-demand click silently reported
+ *      "unavailable". Asserts the query translates and executes.
  *
  * Each check verifies not just "reachable" but "still shaped how we
  * parse it" — the Hipparcos required columns, the `tid` TOI column, an
@@ -45,6 +51,7 @@ import {
   KOI_TAP_PROBE_URL,
   TOI_TAP_PROBE_URL,
   mastTapQueryUrl,
+  mastConeSearchUrl,
   resolveSegmentDownloadUrl,
   MAST_HEALTH_PROBE_TARGET,
   TESS_TPF_HEALTH_PROBE_TARGET,
@@ -58,6 +65,19 @@ import { parseGaiaSourceVotable, isGaiaErrorEnvelope } from '../src/lib/gaiaSour
 
 /** @description Per-check network timeout. Some of these services are slow cold. */
 const TIMEOUT_MS = 60000
+
+/**
+ * @description Timeout for the cone-search check only. Geometry queries
+ * against `ivoa.obscore` are far slower than lookups by `target_name`
+ * (measured 2026-09-02: ~45 s for a bare `TOP 1` geometry query vs ~0.8 s
+ * without geometry), so the shared budget would report a healthy-but-slow
+ * service as a failure.
+ */
+const CONE_TIMEOUT_MS = 180000
+
+/** @description Probe position for the cone search: Tabby's Star (covered by Kepler). */
+const MAST_CONE_PROBE_RA = 301.5642
+const MAST_CONE_PROBE_DEC = 44.4567
 
 /**
  * @description Runs one named check, catching any throw so a single
@@ -315,12 +335,65 @@ async function checkGaia() {
 }
 
 /**
- * @description Runs all eight checks in order (checks 4→5 are dependent,
+ * @description Check 9 — MAST cone-search ADQL translation (issue #34).
+ * The on-demand rescue path (`/api/lightcurve` for any star without a
+ * KIC/TIC id) resolves a target by POSITION, and that query is built by
+ * `mastConeSearchUrl`. It had no probe here, which is exactly how it
+ * broke silently: MAST's ADQL translator rejects the query with HTTP 400
+ * whenever a multi-value predicate (`IN (…)`, or a parenthesized `OR`)
+ * precedes the `CONTAINS(…)=1` geometry term. Every on-demand click then
+ * fell through to "unavailable" (or synthetic, in dev) with nothing
+ * failing loudly.
+ *
+ * Asserts the query TRANSLATES AND EXECUTES — a 400 here means the
+ * clause-ordering contract regressed. It deliberately does NOT assert a
+ * row count: an empty result is a legitimate answer (that patch of sky
+ * was never observed), so requiring rows would make the check fail for a
+ * reason unrelated to the contract. The probe uses Tabby's position,
+ * which IS covered, so a zero-row result is still reported as a warning
+ * in the detail string without failing.
+ *
+ * Uses its own longer timeout: cone searches are genuinely slow
+ * server-side (a bare `TOP 1` geometry query measured ~45 s against
+ * ~0.8 s for a non-geometry query), so the shared 60 s budget is too
+ * tight to distinguish "slow" from "broken".
+ */
+async function checkMastConeSearch() {
+  const url = mastConeSearchUrl(MAST_CONE_PROBE_RA, MAST_CONE_PROBE_DEC)
+  const res = await fetch(url, { signal: AbortSignal.timeout(CONE_TIMEOUT_MS) })
+  const body = await res.text()
+  if (!res.ok) {
+    // MAST reports ADQL translation failures as an XML VOTable envelope
+    // even though we asked for FORMAT=json — surface its own words.
+    const reason = body.match(/value="ERROR">\s*([\s\S]*?)\s*<\/INFO>/)?.[1]?.replace(/\s+/g, ' ')
+    throw new Error(
+      `HTTP ${res.status} — ${reason ?? body.slice(0, 120)}` +
+        ` (issue #34: is the CONTAINS(...) geometry term still FIRST in the WHERE clause?)`,
+    )
+  }
+  if (!body.trimStart().startsWith('{')) {
+    throw new Error(`expected JSON, got ${body.slice(0, 80)}`)
+  }
+  const json = JSON.parse(body)
+  const cols = (json.info ?? json.metadata ?? []).map(c => c.name)
+  for (const required of ['obs_collection', 'target_name', 'access_url']) {
+    if (!cols.includes(required)) {
+      throw new Error(`response missing '${required}' column; columns: [${cols.join(', ')}]`)
+    }
+  }
+  const rows = json.data ?? []
+  return rows.length > 0
+    ? `ADQL translated, ${rows.length} rows at the probe position`
+    : 'ADQL translated OK (0 rows — probe position uncovered?)'
+}
+
+/**
+ * @description Runs all nine checks in order (checks 4→5 are dependent,
  * the rest independent), prints an aligned report, and exits non-zero if
  * any failed.
  */
 async function main() {
-  console.log('External dependency health check — probing 8 live contracts\n')
+  console.log('External dependency health check — probing 9 live contracts\n')
   const results = []
   // Independent checks first, in parallel.
   const [vizier, koi, toi, simbad, gaia] = await Promise.all([
@@ -336,6 +409,7 @@ async function main() {
   results.push(mastTap)
   results.push(await runCheck('MAST FITS download', checkMastDownload))
   results.push(await runCheck('TESS TPF URL derivation', checkTessTpfDerivation))
+  results.push(await runCheck('MAST cone search (ADQL)', checkMastConeSearch))
 
   const nameW = Math.max(...results.map(r => r.name.length))
   for (const r of results) {
