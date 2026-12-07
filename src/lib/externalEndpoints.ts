@@ -133,6 +133,29 @@ export function mastTapQueryUrl(mission: 'Kepler' | 'TESS', targetName: string):
  * @description Builds the MAST cone-search VO-TAP URL used by the on-demand
  * lightcurve path (stars with no KIC/TIC id). Queries both Kepler and TESS
  * collections at a position.
+ *
+ * **CLAUSE ORDER IS LOAD-BEARING — the geometry predicate MUST come first**
+ * (issue #34). MAST's ADQL translator rejects the query with HTTP 400
+ * (`Exception translating ADQL: Unexpected issue translating non-geometry
+ * section of WHERE constraints: null`) whenever a **multi-value** predicate
+ * — `IN (…)`, or a parenthesized `OR` — appears BEFORE the
+ * `CONTAINS(…)=1` term. Measured 2026-09-02, live:
+ *   - `IN ('Kepler','TESS') AND CONTAINS(…)` → 400 (the old shape)
+ *   - `CONTAINS(…) AND IN ('Kepler','TESS')` → 200
+ *   - `IN ('Kepler')` (single value!) before geometry → still 400, so it is
+ *     the predicate FORM, not the number of values
+ *   - a plain `col='x' AND CONTAINS(…)` → 200, so simple equality is fine
+ *     in either position
+ *   - `IN (…)` with NO geometry in the query → 200 (hence `mastTapQueryUrl`
+ *     was never affected)
+ * Keep `CONTAINS(...)=1` as the first WHERE term. Do not "tidy" the filters
+ * back above it, and prefer this over rewriting `IN` as `OR` — the `OR`
+ * form fails identically in the leading position.
+ *
+ * Unrelated to the 400 but worth knowing before setting a client timeout:
+ * cone searches are genuinely SLOW server-side (a bare `TOP 1` geometry
+ * query measured 45 s while a non-geometry query answered in 0.8 s, same
+ * minute). A timeout is not evidence of this bug returning.
  * @param ra Right ascension in degrees.
  * @param dec Declination in degrees.
  * @param radiusDeg Search radius in degrees (default 0.001° ≈ 3.6 arcsec).
@@ -142,9 +165,9 @@ export function mastConeSearchUrl(ra: number, dec: number, radiusDeg = 0.001): s
   const adql =
     `SELECT TOP 20 obs_id, obs_collection, target_name, access_url, access_format ` +
     `FROM ivoa.obscore ` +
-    `WHERE obs_collection IN ('Kepler','TESS') ` +
-    `AND dataproduct_type='timeseries' ` +
-    `AND CONTAINS(POINT('ICRS', s_ra, s_dec), CIRCLE('ICRS', ${ra}, ${dec}, ${radiusDeg}))=1`
+    `WHERE CONTAINS(POINT('ICRS', s_ra, s_dec), CIRCLE('ICRS', ${ra}, ${dec}, ${radiusDeg}))=1 ` +
+    `AND obs_collection IN ('Kepler','TESS') ` +
+    `AND dataproduct_type='timeseries'`
   const params = new URLSearchParams({
     LANG: 'ADQL',
     FORMAT: 'json',
