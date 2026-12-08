@@ -242,6 +242,22 @@ export function mastConeSearchUrl(ra: number, dec: number, radiusDeg = 0.001): s
 }
 
 /**
+ * @description Client-side timeout for the MAST ObsCore cone search
+ * (`mastConeSearchUrl`). ONE constant, used by both /api/lightcurve and
+ * health check 9, so the probe can no longer pass a query that production
+ * gives up on (issue #37: the probe allowed 180 s while the route aborted
+ * at 30 s, so a 59 s answer passed the check and failed every user).
+ *
+ * Deliberately kept at 30 s rather than raised: measured 2026-12-07, the
+ * densest ObsCore regions (the Kepler field, the TESS CVZ) never answered
+ * within 240 s, so no tolerable timeout fixes the cone search. Issue #37
+ * instead resolves position-only stars through their SIMBAD KIC/TIC ids
+ * (sub-second per-target queries) and keeps the cone as a last resort. A
+ * slow cone search is reported as the distinct `timeout` reason.
+ */
+export const MAST_CONE_TIMEOUT_MS = 30000
+
+/**
  * @description Rewrites a TAP `access_url` into a directly-downloadable
  * archive URL. Shared by the lightcurve route's segment fetcher and the
  * health check's MAST-download probe so both resolve URLs identically.

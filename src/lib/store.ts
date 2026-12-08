@@ -129,8 +129,9 @@ export interface LightcurveData {
    * a coverage gap from the star id's shape. Only `'no-coverage'` (an
    * empty archive listing) supports "not observed by Kepler or TESS";
    * `'no-product'` means the star WAS observed but carries no plottable
-   * light curve, and `'rate-limited'` / `'fetch-error'` are transient
-   * failures that must not be described as non-observation at all.
+   * light curve, and `'rate-limited'` / `'timeout'` / `'fetch-error'` are
+   * transient failures that must not be described as non-observation at
+   * all.
    * Undefined for real/synthetic data.
    */
   reason?: LightcurveFailureReason

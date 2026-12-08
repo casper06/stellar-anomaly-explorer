@@ -9,13 +9,16 @@ import {
   TESS_PROVENANCE,
   UNAVAILABLE_PROVENANCE,
   type LightcurveFailureReason,
+  type LightcurveResolvedVia,
 } from '@/lib/anomalyDetector'
 import { readMastLightcurveColumns } from '@/lib/fitsReader'
 import {
   mastTapQueryUrl,
   mastConeSearchUrl,
+  MAST_CONE_TIMEOUT_MS,
   resolveSegmentDownloadUrl,
 } from '@/lib/externalEndpoints'
+import { resolveIdentity, SAFE_LOOKUP } from '@/lib/identityResolver'
 import {
   downloadSegmentsBounded as poolDownloadSegments,
   type SegmentResult,
@@ -166,6 +169,157 @@ interface DiskCacheEntry {
 const DISK_CACHE_DIR = path.join(os.tmpdir(), 'stellar-cache')
 
 /**
+ * @description Client-side timeout for one per-target MAST TAP listing
+ * query (`mastTapQueryUrl`). These are lookups by `target_name` and
+ * answer in well under a second (measured 2026-12-07: 0.24–0.86 s on 20
+ * KIC/TIC targets, one outlier at 4.2 s). Unchanged value; named so the
+ * abort is classified as the `timeout` reason (issue #37). The cone
+ * search uses the shared `MAST_CONE_TIMEOUT_MS` instead.
+ */
+const MAST_TAP_TIMEOUT_MS = 60000
+
+/**
+ * @description EPIC (K2) catalog ids. The route has no K2 path yet (#35),
+ * so an EPIC id is NOT resolved through its SIMBAD identity: it keeps the
+ * position cone search it has always used (issue #37 scopes identity-first
+ * to ids that are not a KIC/TIC/EPIC catalog id).
+ */
+const EPIC_ID = /^EPIC\d+$/
+
+/**
+ * @description Whether a thrown fetch error is our own client-side
+ * timeout firing. `AbortSignal.timeout(ms)` rejects the fetch (or a
+ * mid-flight body read) with a DOMException named `TimeoutError`
+ * (verified on Node 24), distinct from a manual abort's `AbortError` and
+ * from connection failures (`TypeError: fetch failed`).
+ * @param e The caught value.
+ * @returns True when the query was aborted for taking too long.
+ */
+function isTimeoutError(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'TimeoutError'
+}
+
+/**
+ * @description How a position-resolved star (an id that is not a KIC/TIC
+ * catalog id) was mapped to its MAST target, remembered so a later request
+ * can find the cached light curve with NO network call (issue #37: the
+ * cone search used to run on every request, even when the curve itself
+ * was cached). Kept in its OWN small file beside the curve cache rather
+ * than inside the curve entry, so the curve cache's shape — and its
+ * CACHE_SCHEMA_VERSION, which guards the ~9k-star batch cache — is
+ * unchanged.
+ */
+interface ResolutionEntry {
+  schemaVersion: number
+  /** The request id this mapping answers for (e.g. `HIP96825`). */
+  id: string
+  mission: 'Kepler' | 'TESS'
+  targetName: string
+  /** Never `'mission-id'`: those ids map to their target without lookup. */
+  resolvedVia: Exclude<LightcurveResolvedVia, 'mission-id'>
+  /** ISO timestamp of the resolution. */
+  resolvedAt: string
+}
+
+/** @description Schema version of `ResolutionEntry` files; mismatches are ignored (re-resolved). */
+const RESOLUTION_SCHEMA_VERSION = 1
+
+/**
+ * @description In-process mirror of the resolution files. Entries are a
+ * few dozen bytes, so the bound is generous; it exists only so a batch
+ * can't grow it without limit.
+ */
+const resolutionL1 = new LruCache<ResolutionEntry>(1000)
+
+/**
+ * @description Path of the resolution-mapping file for a request id.
+ * Same sanitizer as `diskCachePath`, distinct `lc-resolution-` prefix so
+ * it can never collide with a curve entry (`<id>|<mission>` keys).
+ * @param id Request id.
+ * @returns Absolute file path.
+ */
+function resolutionCachePath(id: string): string {
+  const safe = id.replace(/[^A-Za-z0-9_-]/g, '_')
+  return path.join(DISK_CACHE_DIR, `lc-resolution-${safe}.json`)
+}
+
+/**
+ * @description Reads the remembered resolution for a request id, L1 then
+ * disk, with NO network. Returns null on a missing, malformed,
+ * other-version, or expired file (expiry = the curve cache's TTL: once
+ * the curve has expired the mapping is moot and is simply re-resolved).
+ * @param id Request id.
+ * @param tag Log prefix.
+ * @returns The mapping, or null.
+ */
+async function readResolution(id: string, tag: string): Promise<ResolutionEntry | null> {
+  const inMemory = resolutionL1.get(id)
+  if (inMemory) return inMemory
+  const file = resolutionCachePath(id)
+  try {
+    const stat = await fs.stat(file)
+    if (Date.now() - stat.mtimeMs > DISK_CACHE_TTL_MS) return null
+    const parsed = JSON.parse(await fs.readFile(file, 'utf8')) as Partial<ResolutionEntry>
+    if (
+      parsed.schemaVersion !== RESOLUTION_SCHEMA_VERSION ||
+      parsed.id !== id ||
+      (parsed.mission !== 'Kepler' && parsed.mission !== 'TESS') ||
+      typeof parsed.targetName !== 'string' ||
+      (parsed.resolvedVia !== 'identity' && parsed.resolvedVia !== 'cone')
+    ) {
+      console.error(`${tag} resolution cache for ${id} malformed or other schema; ignoring`)
+      return null
+    }
+    const entry = parsed as ResolutionEntry
+    resolutionL1.set(id, entry)
+    return entry
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.error(`${tag} resolution cache read error for ${id}:`, e)
+    }
+    return null
+  }
+}
+
+/**
+ * @description Remembers how a request id resolved (L1 + atomic disk
+ * write). Called only after a REAL curve was served for it, so the mapping
+ * always points at a curve that exists.
+ * @param id Request id.
+ * @param mission Mission that served the curve.
+ * @param targetName Archive target name.
+ * @param resolvedVia How the target was found.
+ * @param tag Log prefix.
+ */
+async function writeResolution(
+  id: string,
+  mission: 'Kepler' | 'TESS',
+  targetName: string,
+  resolvedVia: Exclude<LightcurveResolvedVia, 'mission-id'>,
+  tag: string,
+): Promise<void> {
+  const entry: ResolutionEntry = {
+    schemaVersion: RESOLUTION_SCHEMA_VERSION,
+    id,
+    mission,
+    targetName,
+    resolvedVia,
+    resolvedAt: new Date().toISOString(),
+  }
+  resolutionL1.set(id, entry)
+  const file = resolutionCachePath(id)
+  const tmp = `${file}.${process.pid}.tmp`
+  try {
+    await fs.mkdir(DISK_CACHE_DIR, { recursive: true })
+    await fs.writeFile(tmp, JSON.stringify(entry), 'utf8')
+    await fs.rename(tmp, file)
+  } catch (e) {
+    console.error(`${tag} resolution cache write error for ${id}:`, e)
+    try { await fs.unlink(tmp) } catch { /* ignore */ }
+  }
+}
+
+/**
  * @description Returns the cache file path for a given star id. Sanitizes
  * the id so unexpected characters can't escape the cache directory.
  * @param id Catalog id (e.g. "KIC8462852").
@@ -303,6 +457,10 @@ async function writeDiskCache(
  *     Kepler/TESS target we can follow up on). The target was observed;
  *     we just have nothing plottable. Split out from `no-coverage`
  *     because "not observed" would overstate what the listing proves.
+ *   - `timeout` — the per-target TAP listing or the cone search was
+ *     aborted by our own client-side timeout (`MAST_TAP_TIMEOUT_MS` /
+ *     `MAST_CONE_TIMEOUT_MS`): MAST was too slow, coverage unknown, a
+ *     retry may work (issue #37).
  *   - `fetch-error` — everything else: non-429 HTTP errors, JSON parse
  *     failures, a missing `access_url` column, all segments failing to
  *     download, below-floor segment coverage, or a thrown exception.
@@ -517,45 +675,39 @@ function isPdcLightcurveUrl(url: string, mission: 'Kepler' | 'TESS'): boolean {
 }
 
 /**
- * @description Tries to fetch and parse a real PDC light curve from MAST
- * via the VO-TAP service for either Kepler or TESS. One TAP query
- * returns one row per mission-segment (Kepler quarter / TESS sector)
- * for the target; we download the PDC `_lc.fits` / `_llc.fits` files
- * through a BOUNDED worker pool with per-segment retry (not an unbounded
- * `Promise.all` — that let archive.stsci.edu drop a random subset of the
- * connections and silently produce a partial curve), normalize each by
- * its own median (so the seams don't jump), then concatenate and sort by
- * time. This is what makes the famous Tabby's Star dips (Q8, Q16)
- * visible — the first quarter alone is just commissioning data.
- *
- * The returned `expectedSegments` is how many PDC segments TAP LISTED
- * for the target; `segmentFiles.length` is how many actually downloaded.
- * When they differ the curve is PARTIAL and the caller flags it. Below
- * `MIN_SEGMENT_COVERAGE_TO_SERVE` coverage we report a failure instead of
- * a badly-truncated curve.
- *
- * On failure this returns a DISCRIMINATED result carrying the reason
- * rather than a bare null, so the caller can tell an empty archive
- * listing (`no-coverage`) apart from a listing with no plottable product
- * (`no-product`), throttling (`rate-limited`), or an indeterminate
- * transport/parse failure (`fetch-error`). Only `no-coverage` licenses
- * "neither mission pointed at it" copy in the UI.
+ * @description A successful per-target listing: the PDC light-curve
+ * segment URLs MAST listed for one target (at least one), their short
+ * filenames for logs, and how many observation rows the listing held.
+ */
+interface PdcListing {
+  ok: true
+  lcUrls: string[]
+  lcFilenames: string[]
+  rows: number
+}
+
+/**
+ * @description Runs the per-target MAST TAP listing query for one
+ * mission target and keeps only its PDC light-curve segments. This is the
+ * fast query (lookup by `target_name`, sub-second) — separated from the
+ * segment download so identity-first resolution (issue #37) can list a
+ * star's KIC and TIC targets in parallel and download only the mission it
+ * picks. An empty listing is `no-coverage`, rows without a PDC light
+ * curve are `no-product`, a 429 is `rate-limited`, an aborted query is
+ * `timeout`, anything else `fetch-error`.
  * @param mission The mission whose collection to query.
  * @param targetName Archive target name (mission-specific format).
- * @returns `{ ok: true, curve }` with the concatenated light curve, the
- * archive filenames of the segments that parsed, and the expected segment
- * count — or `{ ok: false, reason, detail }` on failure / below-floor
- * coverage.
+ * @returns The PDC listing, or `{ ok: false, reason, detail }`.
  */
-async function tryFetchRealLightcurve(
+async function listPdcSegments(
   mission: 'Kepler' | 'TESS',
   targetName: string,
-): Promise<FetchOutcome> {
+): Promise<PdcListing | { ok: false; reason: LightcurveFailureReason; detail: string }> {
   const tag = '[lightcurve]'
   try {
     const tapUrl = mastTapQueryUrl(mission, targetName)
     console.error(`${tag} ${mission} TAP query URL: ${tapUrl}`)
-    const tapRes = await fetch(tapUrl, { signal: AbortSignal.timeout(60000) })
+    const tapRes = await fetch(tapUrl, { signal: AbortSignal.timeout(MAST_TAP_TIMEOUT_MS) })
     console.error(`${tag} ${mission} TAP status: ${tapRes.status} ${tapRes.statusText}`)
     if (!tapRes.ok) {
       const body = await tapRes.text().catch(() => '<unreadable>')
@@ -602,20 +754,13 @@ async function tryFetchRealLightcurve(
       const inner = m ? decodeURIComponent(m[1]) : u
       return inner.split('/').pop() ?? inner
     })
-    const segmentLabel = mission === 'Kepler' ? '_llc.fits quarters' : '_lc.fits sectors'
-    // `expectedSegments` is MAST's own count of PDC segments for this
-    // target — the ground-truth baseline for detecting a partial download.
-    const expectedSegments = lcUrls.length
-    console.error(
-      `${tag} ${expectedSegments} ${segmentLabel} to download (pool of ${SEGMENT_DOWNLOAD_CONCURRENCY}): ${lcFilenames.join(', ')}`,
-    )
     // The confirmed-absence branches: MAST answered successfully and we
     // still have no PDC light curve. Everything else in this function is
     // "we could not find out". Which absence it is turns on whether the
     // listing was empty or merely held no plottable product — the archive
     // returning rows means the target WAS observed, so that case must not
     // be reported as non-observation.
-    if (expectedSegments === 0) {
+    if (lcUrls.length === 0) {
       return rows.length === 0
         ? {
             ok: false,
@@ -628,6 +773,87 @@ async function tryFetchRealLightcurve(
             detail: `${mission} TAP listed ${rows.length} observation rows for ${targetName}, none a PDC light curve`,
           }
     }
+    return { ok: true, lcUrls, lcFilenames, rows: rows.length }
+  } catch (e) {
+    console.error(`${tag} caught error in listPdcSegments:`, e)
+    // Our own timeout firing (MAST too slow) vs any other connection-level
+    // failure — coverage indeterminate either way.
+    if (isTimeoutError(e)) {
+      return {
+        ok: false,
+        reason: 'timeout',
+        detail: `${mission} TAP listing for ${targetName} did not answer within ${MAST_TAP_TIMEOUT_MS / 1000} s`,
+      }
+    }
+    return { ok: false, reason: 'fetch-error', detail: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/**
+ * @description Tries to fetch and parse a real PDC light curve from MAST
+ * via the VO-TAP service for either Kepler or TESS. One TAP query
+ * returns one row per mission-segment (Kepler quarter / TESS sector)
+ * for the target; we download the PDC `_lc.fits` / `_llc.fits` files
+ * through a BOUNDED worker pool with per-segment retry (not an unbounded
+ * `Promise.all` — that let archive.stsci.edu drop a random subset of the
+ * connections and silently produce a partial curve), normalize each by
+ * its own median (so the seams don't jump), then concatenate and sort by
+ * time. This is what makes the famous Tabby's Star dips (Q8, Q16)
+ * visible — the first quarter alone is just commissioning data.
+ *
+ * The returned `expectedSegments` is how many PDC segments TAP LISTED
+ * for the target; `segmentFiles.length` is how many actually downloaded.
+ * When they differ the curve is PARTIAL and the caller flags it. Below
+ * `MIN_SEGMENT_COVERAGE_TO_SERVE` coverage we report a failure instead of
+ * a badly-truncated curve.
+ *
+ * On failure this returns a DISCRIMINATED result carrying the reason
+ * rather than a bare null, so the caller can tell an empty archive
+ * listing (`no-coverage`) apart from a listing with no plottable product
+ * (`no-product`), throttling (`rate-limited`), an aborted listing query
+ * (`timeout`), or an indeterminate transport/parse failure
+ * (`fetch-error`). Only `no-coverage` licenses
+ * "neither mission pointed at it" copy in the UI.
+ * @param mission The mission whose collection to query.
+ * @param targetName Archive target name (mission-specific format).
+ * @returns `{ ok: true, curve }` with the concatenated light curve, the
+ * archive filenames of the segments that parsed, and the expected segment
+ * count — or `{ ok: false, reason, detail }` on failure / below-floor
+ * coverage.
+ */
+async function tryFetchRealLightcurve(
+  mission: 'Kepler' | 'TESS',
+  targetName: string,
+): Promise<FetchOutcome> {
+  const listing = await listPdcSegments(mission, targetName)
+  if (!listing.ok) return listing
+  return downloadListedCurve(mission, listing)
+}
+
+/**
+ * @description Downloads, normalizes and stitches the PDC segments of a
+ * listing already returned by `listPdcSegments` (see
+ * `tryFetchRealLightcurve` for the pipeline and its coverage floor).
+ * Used directly by identity-first resolution, which lists a star's
+ * targets first and downloads only the mission it picks (issue #37).
+ * @param mission Mission the listing belongs to.
+ * @param listing A successful PDC listing (at least one segment).
+ * @returns `{ ok: true, curve }` or `{ ok: false, reason, detail }`.
+ */
+async function downloadListedCurve(
+  mission: 'Kepler' | 'TESS',
+  listing: PdcListing,
+): Promise<FetchOutcome> {
+  const tag = '[lightcurve]'
+  const { lcUrls, lcFilenames } = listing
+  try {
+    const segmentLabel = mission === 'Kepler' ? '_llc.fits quarters' : '_lc.fits sectors'
+    // `expectedSegments` is MAST's own count of PDC segments for this
+    // target — the ground-truth baseline for detecting a partial download.
+    const expectedSegments = lcUrls.length
+    console.error(
+      `${tag} ${expectedSegments} ${segmentLabel} to download (pool of ${SEGMENT_DOWNLOAD_CONCURRENCY}): ${lcFilenames.join(', ')}`,
+    )
 
     // Download + parse through the bounded pool with per-segment retry.
     // Pair each success with its archive filename — the successful list is
@@ -695,10 +921,26 @@ async function tryFetchRealLightcurve(
     )
     return { ok: true, curve: { times, flux, segmentFiles, expectedSegments } }
   } catch (e) {
-    console.error(`${tag} caught error in tryFetchRealLightcurve:`, e)
-    // Connection-level failure / timeout — coverage indeterminate.
+    console.error(`${tag} caught error in downloadListedCurve:`, e)
+    // Unexpected failure while stitching — coverage indeterminate. (Segment
+    // timeouts are handled per segment by the pool, as transient retries.)
     return { ok: false, reason: 'fetch-error', detail: e instanceof Error ? e.message : String(e) }
   }
+}
+
+/**
+ * @description The route's single mission-preference rule for a
+ * position-resolved star with light curves from BOTH missions: prefer
+ * TESS — broader sky coverage and shorter cadence make it the better
+ * default for the on-demand path, where the user clicked something the
+ * catalogs didn't already index. Used by the cone search (where the rule
+ * has always lived) and by identity-first resolution (issue #37), so the
+ * two paths can't disagree.
+ * @param byMission The candidate for each mission, when present.
+ * @returns The TESS candidate if present, else the Kepler one, else undefined.
+ */
+function preferMission<T>(byMission: { Kepler?: T; TESS?: T }): T | undefined {
+  return byMission.TESS ?? byMission.Kepler
 }
 
 /**
@@ -728,7 +970,7 @@ async function resolveTargetByPosition(
   try {
     const url = mastConeSearchUrl(ra, dec)
     console.error(`${tag} cone search URL: ${url}`)
-    const res = await fetch(url, { signal: AbortSignal.timeout(30000) })
+    const res = await fetch(url, { signal: AbortSignal.timeout(MAST_CONE_TIMEOUT_MS) })
     if (!res.ok) {
       console.error(`${tag} cone search failed: HTTP ${res.status}`)
       if (res.status === 429) {
@@ -740,6 +982,9 @@ async function resolveTargetByPosition(
     try {
       tap = (await res.json()) as TapResponse
     } catch (e) {
+      // The timeout can fire mid-body too; that is MAST being slow, not a
+      // malformed response.
+      if (isTimeoutError(e)) throw e
       console.error(`${tag} cone search JSON parse error:`, e)
       return { ok: false, reason: 'fetch-error', detail: 'cone search response was not valid JSON' }
     }
@@ -759,12 +1004,11 @@ async function resolveTargetByPosition(
     if (rows.length === 0) {
       return { ok: false, reason: 'no-coverage', detail: `no MAST observation within the search radius of (${ra}, ${dec})` }
     }
-    // Prefer TESS if both missions have data — broader sky coverage
-    // and shorter cadence make it the better default for the
-    // on-demand path, where the user clicked something the catalogs
-    // didn't already index.
-    let kepler: { ok: true; mission: 'Kepler'; targetName: string } | null = null
-    let tess: { ok: true; mission: 'TESS'; targetName: string } | null = null
+    // Prefer TESS if both missions have data (`preferMission`, shared
+    // with identity-first resolution).
+    type Found = { ok: true; mission: 'Kepler' | 'TESS'; targetName: string }
+    let kepler: Found | undefined
+    let tess: Found | undefined
     for (const row of rows) {
       const coll = row[collIdx]
       const tname = row[tnameIdx]
@@ -773,7 +1017,7 @@ async function resolveTargetByPosition(
       if (coll === 'TESS' && !tess) tess = { ok: true, mission: 'TESS', targetName: tname }
       if (kepler && tess) break
     }
-    const resolved = tess ?? kepler
+    const resolved = preferMission({ Kepler: kepler, TESS: tess })
     if (resolved) return resolved
     // Rows came back but none named a usable Kepler/TESS target. Something
     // WAS observed at this position, so this is `no-product`, not the
@@ -785,8 +1029,107 @@ async function resolveTargetByPosition(
     }
   } catch (e) {
     console.error(`${tag} cone search caught:`, e)
+    if (isTimeoutError(e)) {
+      // Issue #37: MAST's cone search is slow in dense ObsCore regions; our
+      // own timeout fired. Coverage unknown, a retry may work.
+      return {
+        ok: false,
+        reason: 'timeout',
+        detail: `cone search did not answer within ${MAST_CONE_TIMEOUT_MS / 1000} s at (${ra}, ${dec})`,
+      }
+    }
     return { ok: false, reason: 'fetch-error', detail: e instanceof Error ? e.message : String(e) }
   }
+}
+
+/**
+ * @description Outcome of identity-first resolution (issue #37):
+ * - `resolved`: the identity listed a KIC/TIC whose per-target listing
+ *   holds a PDC light curve; `listing` is reused for the download.
+ * - `final`: the identity listed a KIC and/or TIC and their listings
+ *   settled the answer with NO usable light curve (`no-coverage` when every
+ *   listing was empty, `no-product` when rows but no light curve, or the
+ *   failure reason when a listing could not be read). The cone search is
+ *   NOT tried: it would ask MAST the same question, far more slowly.
+ * - `fallback`: identity cannot decide — a confirmed SIMBAD miss, SIMBAD
+ *   unreachable on every front, or an identity with no KIC/TIC. Only these
+ *   license the cone search.
+ */
+type IdentityOutcome =
+  | { kind: 'resolved'; mission: 'Kepler' | 'TESS'; targetName: string; listing: PdcListing }
+  | { kind: 'final'; reason: LightcurveFailureReason; detail: string }
+  | { kind: 'fallback'; why: string }
+
+/**
+ * @description Resolves a position-only star (e.g. `HIP96825`) to its MAST
+ * target through its SIMBAD identity, the fast replacement for the cone
+ * search (issue #37). Measured 2026-12-07 on 15 Hipparcos stars: SIMBAD
+ * 0.17–0.56 s and per-target listings 0.24–0.86 s (one 4.2 s), against a
+ * cone search that never answered within 240 s in the Kepler field or the
+ * TESS CVZ.
+ *
+ * Uses the SAME resolver and cache as /api/identity (`resolveIdentity`:
+ * 30-day TTL, cached misses, CDS → CfA mirror with `servedBy`), in-process
+ * — never an HTTP call to our own route. The identity's KIC and TIC are
+ * listed IN PARALLEL with the existing per-target query
+ * (`listPdcSegments`); among those with a PDC light curve the mission is
+ * chosen by `preferMission` (TESS first).
+ * @param id Request id (already known NOT to be a KIC/TIC/EPIC id).
+ * @param tag Log prefix.
+ * @returns See `IdentityOutcome`.
+ */
+async function resolveViaIdentity(id: string, tag: string): Promise<IdentityOutcome> {
+  if (!SAFE_LOOKUP.test(id)) {
+    return { kind: 'fallback', why: `id '${id}' is not a valid SIMBAD lookup key` }
+  }
+  const resolution = await resolveIdentity(id, `${tag} [identity ${id}]`)
+  if (resolution.source === 'unavailable') {
+    return { kind: 'fallback', why: `SIMBAD unreachable on every front (${resolution.error ?? 'unknown error'})` }
+  }
+  const identity = resolution.identity
+  if (!identity) {
+    return { kind: 'fallback', why: `SIMBAD has no record of ${id} (confirmed miss, servedBy ${resolution.servedBy})` }
+  }
+  const candidates: Array<{ mission: 'Kepler' | 'TESS'; targetName: string; label: string }> = []
+  if (identity.kic) {
+    const t = identifyMastTarget(`KIC${identity.kic}`)
+    if (t) candidates.push({ ...t, label: `KIC ${identity.kic}` })
+  }
+  if (identity.tic) {
+    const t = identifyMastTarget(`TIC${identity.tic}`)
+    if (t) candidates.push({ ...t, label: `TIC ${identity.tic}` })
+  }
+  if (candidates.length === 0) {
+    return { kind: 'fallback', why: `SIMBAD identity ${identity.mainId} lists no KIC or TIC` }
+  }
+  console.error(
+    `${tag} ${id} = ${identity.mainId} (SIMBAD ${resolution.source}${resolution.stale ? ', stale' : ''}, servedBy ${resolution.servedBy}); ` +
+      `listing ${candidates.map(c => c.label).join(' + ')} in parallel`,
+  )
+  const listings = await Promise.all(candidates.map(c => listPdcSegments(c.mission, c.targetName)))
+
+  const withCurve: { Kepler?: IdentityOutcome; TESS?: IdentityOutcome } = {}
+  listings.forEach((l, i) => {
+    if (l.ok) {
+      const c = candidates[i]
+      withCurve[c.mission] = { kind: 'resolved', mission: c.mission, targetName: c.targetName, listing: l }
+    }
+  })
+  const picked = preferMission(withCurve)
+  if (picked) return picked
+
+  // No listed id has a light curve. Say exactly as much as the listings
+  // proved: an unreadable listing leaves coverage unknown (its reason
+  // wins); otherwise any rows mean "observed, nothing to plot"; only
+  // all-empty listings mean "not observed".
+  const failures = listings.flatMap((l, i) =>
+    l.ok ? [] : [{ reason: l.reason, detail: l.detail, label: candidates[i].label }],
+  )
+  const detail = failures.map(f => `${f.label}: ${f.detail}`).join('; ')
+  const indeterminate = failures.find(f => f.reason !== 'no-coverage' && f.reason !== 'no-product')
+  if (indeterminate) return { kind: 'final', reason: indeterminate.reason, detail }
+  if (failures.some(f => f.reason === 'no-product')) return { kind: 'final', reason: 'no-product', detail }
+  return { kind: 'final', reason: 'no-coverage', detail }
 }
 
 /**
@@ -808,9 +1151,10 @@ function missionMeta(mission: 'Kepler' | 'TESS') {
  * data-integrity principle (never a silent partial result).
  * @param data Cached/fetched curve including segment coverage.
  * @param mission Mission that served the data.
+ * @param resolvedVia How the MAST target was found (issue #37).
  * @returns JSON response with `source: 'real'` plus the partial flags.
  */
-function realResponse(data: CachedCurve, mission: 'Kepler' | 'TESS') {
+function realResponse(data: CachedCurve, mission: 'Kepler' | 'TESS', resolvedVia: LightcurveResolvedVia) {
   const m = missionMeta(mission)
   const recovered = data.segmentFiles.length
   const expected = data.expectedSegments
@@ -823,18 +1167,49 @@ function realResponse(data: CachedCurve, mission: 'Kepler' | 'TESS') {
     gapDays: m.gapDays,
     partial: recovered < expected,
     segments: { recovered, expected },
+    resolvedVia,
   })
+}
+
+/**
+ * @description Looks a curve up in L1 (in-process) then L2 (disk), with
+ * no network. An L2 hit is promoted into L1.
+ * @param cacheKey `"<id>|<mission>"` cache key.
+ * @param tag Log prefix.
+ * @returns The cached curve, or null.
+ */
+async function readCachedCurve(cacheKey: string, tag: string): Promise<CachedCurve | null> {
+  const inMemory = cache.get(cacheKey)
+  if (inMemory) {
+    console.error(`${tag} in-process cache HIT for ${cacheKey}`)
+    return inMemory
+  }
+  const onDisk = await readDiskCache(cacheKey, tag)
+  if (onDisk) cache.set(cacheKey, onDisk)
+  return onDisk
 }
 
 /**
  * @description GET /api/lightcurve/[id] — returns a star's light curve as
  * JSON. The id determines which path runs:
  *
- *   - `KIC{N}` / bare numeric: query MAST Kepler collection.
- *   - `TIC{N}`: query MAST TESS collection.
- *   - Anything else (`HIP*`, `SYN*`, etc.): if `?ra=…&dec=…` were
- *     provided, do a MAST cone search at that position to find any
- *     observed mission target. Otherwise skip MAST entirely.
+ *   - `KIC{N}` / bare numeric: query MAST Kepler collection
+ *     (`resolvedVia: 'mission-id'`).
+ *   - `TIC{N}`: query MAST TESS collection (`'mission-id'`).
+ *   - Anything else, when `?ra=…&dec=…` were provided (a position-only
+ *     star, e.g. a Hipparcos click) — issue #37, in this order:
+ *       1. a light curve already cached for this id, found through the
+ *          remembered resolution, with NO network call;
+ *       2. the star's SIMBAD identity (shared resolver + cache with
+ *          /api/identity): its KIC and/or TIC listed in parallel, TESS
+ *          preferred (`'identity'`). If they settle the answer without a
+ *          light curve that answer is final — no cone search;
+ *       3. the MAST cone search, ONLY when identity was a confirmed miss,
+ *          unreachable on every SIMBAD front, or listed no KIC/TIC
+ *          (`'cone'`).
+ *     `EPIC{N}` ids skip step 2 (no K2 path yet, #35) and keep the cone.
+ *   - A non-catalog id with no position: MAST is not queried
+ *     (`resolvedVia: null`).
  *
  * Synthetic fallback policy:
  *   - On-demand requests (`?onDemand=1`) NEVER receive synthetic data,
@@ -845,17 +1220,22 @@ function realResponse(data: CachedCurve, mission: 'Kepler' | 'TESS') {
  *     synthetic in dev, unavailable in production.
  *
  * An `unavailable` response also carries `reason`
- * (`'rate-limited' | 'no-coverage' | 'no-product' | 'fetch-error'`) plus
- * a human-readable `error` detail, so the panel can say what actually
- * happened rather than inferring a coverage gap from the id's shape.
- * `no-coverage` means MAST was consulted and reported nothing at all;
- * `no-product` means it reported observations but no plottable light
- * curve — only the former supports "not observed" copy.
+ * (`'rate-limited' | 'no-coverage' | 'no-product' | 'timeout' |
+ * 'fetch-error'`) plus a human-readable `error` detail, so the panel can
+ * say what actually happened rather than inferring a coverage gap from the
+ * id's shape. `no-coverage` means MAST was consulted and reported nothing
+ * at all; `no-product` means it reported observations but no plottable
+ * light curve — only the former supports "not observed" copy. `timeout`
+ * means MAST answered too slowly and a retry may work.
+ *
+ * Every response carries `resolvedVia` so the resolution path is labeled,
+ * never silent.
  *
  * @param req Request — we read `ra`/`dec`/`onDemand` from the query string.
  * @param ctx Route context carrying the dynamic `id` segment.
- * @returns JSON `{ times, flux, source, provenance, mission, gapDays }`,
- * plus `{ reason, error }` when `source` is `'unavailable'`.
+ * @returns JSON `{ times, flux, source, provenance, mission, gapDays,
+ * resolvedVia }`, plus `{ reason, error }` when `source` is
+ * `'unavailable'`.
  */
 export async function GET(
   req: Request,
@@ -877,7 +1257,7 @@ export async function GET(
 
   // Why we ended up with no data, threaded into the unavailable response
   // so the UI can describe the actual cause. Starts as the "we never even
-  // asked MAST" case (no mission id and no position to cone-search with),
+  // asked MAST" case (no mission id and no position to resolve with),
   // and is overwritten by whichever stage actually failed.
   let failure: { reason: LightcurveFailureReason; detail: string } = {
     reason: 'fetch-error',
@@ -886,53 +1266,92 @@ export async function GET(
 
   // Dispatch the id to a mission archive when possible.
   let target = identifyMastTarget(id)
-  // If we couldn't infer a mission from the id and the caller supplied
-  // a position, cone-search MAST to see whether the patch of sky has
-  // ever been observed. This is the on-demand path for non-catalog
-  // stars (Hipparcos clicks, etc).
+  let resolvedVia: LightcurveResolvedVia | null = target ? 'mission-id' : null
+  // A listing already fetched during identity resolution, reused so the
+  // per-target query isn't repeated before the download.
+  let listing: PdcListing | null = null
+
   if (!target && havePos) {
-    console.error(`${tag} ${id} has no mission id; cone-searching at ${ra}, ${dec}`)
-    const resolved = await resolveTargetByPosition(ra, dec)
-    if (resolved.ok) {
-      target = { mission: resolved.mission, targetName: resolved.targetName }
-      console.error(`${tag} cone search resolved ${id} → ${target.mission}/${target.targetName}`)
+    // 1. Cached light curve via the remembered resolution — no network.
+    const known = await readResolution(id, tag)
+    if (known) {
+      const cached = await readCachedCurve(`${id}|${known.mission}`, tag)
+      if (cached) {
+        console.error(`${tag} ${id} served from cache via remembered ${known.resolvedVia} resolution → ${known.mission}/${known.targetName}`)
+        return realResponse(cached, known.mission, known.resolvedVia)
+      }
+    }
+
+    // 2. Identity first (not for EPIC ids — K2 is out of scope, #35).
+    let coneAllowed = true
+    if (EPIC_ID.test(id)) {
+      console.error(`${tag} ${id} is an EPIC id (no K2 path yet); skipping identity, cone-searching`)
     } else {
-      // Carries `no-coverage` only when the cone search genuinely came back
-      // empty — that's what licenses the "not observed" copy downstream.
-      failure = { reason: resolved.reason, detail: resolved.detail }
-      console.error(`${tag} cone search did not resolve ${id}: ${resolved.reason} (${resolved.detail})`)
+      const viaIdentity = await resolveViaIdentity(id, tag)
+      if (viaIdentity.kind === 'resolved') {
+        target = { mission: viaIdentity.mission, targetName: viaIdentity.targetName }
+        listing = viaIdentity.listing
+        resolvedVia = 'identity'
+        coneAllowed = false
+        console.error(`${tag} identity resolved ${id} → ${target.mission}/${target.targetName}`)
+      } else if (viaIdentity.kind === 'final') {
+        failure = { reason: viaIdentity.reason, detail: viaIdentity.detail }
+        resolvedVia = 'identity'
+        coneAllowed = false
+        console.error(`${tag} identity settled ${id} without a light curve: ${viaIdentity.reason} (${viaIdentity.detail}); no cone search`)
+      } else {
+        console.error(`${tag} identity cannot resolve ${id}: ${viaIdentity.why}; falling back to the cone search`)
+      }
+    }
+
+    // 3. Cone search — last resort.
+    if (coneAllowed) {
+      resolvedVia = 'cone'
+      console.error(`${tag} ${id} cone-searching at ${ra}, ${dec}`)
+      const resolved = await resolveTargetByPosition(ra, dec)
+      if (resolved.ok) {
+        target = { mission: resolved.mission, targetName: resolved.targetName }
+        console.error(`${tag} cone search resolved ${id} → ${target.mission}/${target.targetName}`)
+      } else {
+        // Carries `no-coverage` only when the cone search genuinely came back
+        // empty — that's what licenses the "not observed" copy downstream.
+        failure = { reason: resolved.reason, detail: resolved.detail }
+        console.error(`${tag} cone search did not resolve ${id}: ${resolved.reason} (${resolved.detail})`)
+      }
     }
   }
 
-  if (target) {
-    // L1: in-process cache (instant, lost on restart). Keyed by id +
-    // mission so that a Kepler hit and a TESS hit at the same RA/Dec
-    // can both cache independently — won't happen often but it's the
-    // right semantics.
-    const cacheKey = `${id}|${target.mission}`
-    if (cache.has(cacheKey)) {
-      console.error(`${tag} in-process cache HIT for ${cacheKey}`)
-      return realResponse(cache.get(cacheKey)!, target.mission)
+  if (target && resolvedVia) {
+    const via: LightcurveResolvedVia = resolvedVia
+    // Remember how a non-catalog id resolved, once a real curve is served
+    // for it, so step 1 above can serve it next time with no network.
+    const remember = (mission: 'Kepler' | 'TESS', targetName: string) => {
+      if (via !== 'mission-id') void writeResolution(id, mission, targetName, via, tag)
     }
 
-    // L2: disk cache (survives restarts; 7-day TTL). Same key.
-    const onDisk = await readDiskCache(cacheKey, tag)
-    if (onDisk) {
-      cache.set(cacheKey, onDisk)
-      return realResponse(onDisk, target.mission)
+    // L1 then L2 curve cache. Keyed by id + mission so that a Kepler hit and
+    // a TESS hit for the same request id can both cache independently.
+    const cacheKey = `${id}|${target.mission}`
+    const cached = await readCachedCurve(cacheKey, tag)
+    if (cached) {
+      remember(target.mission, target.targetName)
+      return realResponse(cached, target.mission, via)
     }
 
     console.error(`${tag} ${id} → ${target.mission} target_name='${target.targetName}'; querying MAST TAP`)
-    const real = await tryFetchRealLightcurve(target.mission, target.targetName)
+    const real = listing
+      ? await downloadListedCurve(target.mission, listing)
+      : await tryFetchRealLightcurve(target.mission, target.targetName)
     if (real.ok) {
-      console.error(`${tag} returning REAL ${target.mission} data for ${id}`)
+      console.error(`${tag} returning REAL ${target.mission} data for ${id} (resolvedVia ${via})`)
       cache.set(cacheKey, real.curve)
       void writeDiskCache(cacheKey, real.curve, tag)
-      return realResponse(real.curve, target.mission)
+      remember(target.mission, target.targetName)
+      return realResponse(real.curve, target.mission, via)
     }
     failure = { reason: real.reason, detail: real.detail }
     console.error(`${tag} MAST fetch failed for ${id} (${target.mission}): ${real.reason} — ${real.detail}`)
-  } else if (!havePos) {
+  } else if (!havePos && !target) {
     console.error(`${tag} ${id} is not a parseable KIC/TIC id and no position supplied; skipping MAST`)
   }
 
@@ -949,11 +1368,12 @@ export async function GET(
       provenance: SYNTHETIC_PROVENANCE,
       mission: null,
       gapDays: GAP_DAYS_KEPLER,
+      resolvedVia,
     })
   }
 
   console.error(
-    `${tag} returning UNAVAILABLE for ${id}${onDemand ? ' (onDemand)' : ''} — ${failure.reason}: ${failure.detail}`,
+    `${tag} returning UNAVAILABLE for ${id}${onDemand ? ' (onDemand)' : ''} — ${failure.reason}: ${failure.detail} (resolvedVia ${resolvedVia})`,
   )
   return NextResponse.json({
     times: [],
@@ -968,5 +1388,6 @@ export async function GET(
     // human-readable amplification.
     reason: failure.reason,
     error: failure.detail,
+    resolvedVia,
   })
 }
