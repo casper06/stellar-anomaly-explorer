@@ -4,6 +4,7 @@ import type { CurveProfile, CurvePattern } from './curveClassifier'
 import type { SimbadIdentity } from './simbadIds'
 import type { GaiaDescription } from './gaiaSource'
 import type { LightcurveFailureReason } from './anomalyDetector'
+import type { CatalogStatus } from './starCatalog'
 
 /**
  * @description Catalog of origin for a star. Used by the renderer to pick
@@ -258,6 +259,15 @@ interface AppState {
    */
   toiError: string | null
   /**
+   * @description What the rendered background sky is (issue #39): `'real'`
+   * Hipparcos catalog, `'seeds-only'` (catalog unavailable outside
+   * development — only the curated seeds), or `'synthetic'` (catalog
+   * unavailable in development — random fillers). Null until the catalog
+   * fetch resolves. The HUD shows a persistent notice for any non-real
+   * value so a degraded sky is never silent.
+   */
+  catalogStatus: CatalogStatus | null
+  /**
    * @description Subset of the merged catalog that has `hasAnomaly: true`,
    * pre-sorted by `anomalyScore` descending. Populated by `page.tsx`
    * after the KOI merge so HUD nav buttons ('GO TO NEAREST', 'NEXT
@@ -343,6 +353,7 @@ interface AppState {
   setKoiError: (err: string | null) => void
   setToiCount: (n: number) => void
   setToiError: (err: string | null) => void
+  setCatalogStatus: (status: CatalogStatus) => void
   setAnomalyStars: (stars: Star[]) => void
   setNextAnomalyCursor: (i: number) => void
   requestFlyTo: (ra: number, dec: number, zoomMode?: 'target' | 'region') => void
@@ -410,6 +421,7 @@ export const useStore = create<AppState>((set) => ({
   koiError: null,
   toiCount: 0,
   toiError: null,
+  catalogStatus: null,
   anomalyStars: [],
   nextAnomalyCursor: -1,
   // Sets start empty; the page calls hydratePersistedSets() once on
@@ -453,6 +465,7 @@ export const useStore = create<AppState>((set) => ({
   setKoiError: (err) => set({ koiError: err }),
   setToiCount: (n) => set({ toiCount: n }),
   setToiError: (err) => set({ toiError: err }),
+  setCatalogStatus: (status) => set({ catalogStatus: status }),
   setAnomalyStars: (stars) => set({ anomalyStars: stars, nextAnomalyCursor: -1 }),
   setNextAnomalyCursor: (i) => set({ nextAnomalyCursor: i }),
   requestFlyTo: (ra, dec, zoomMode = 'target') =>
