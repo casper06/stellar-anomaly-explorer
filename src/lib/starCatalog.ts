@@ -1,4 +1,5 @@
 import type { StarSource } from './store'
+import type { VizierHostId } from './externalEndpoints'
 import { quadrantFor } from './quadrants'
 
 /**
@@ -33,7 +34,8 @@ export interface CatalogStar {
 /**
  * @description Hand-curated list of real stars known for anomalous light curves. These act
  * as guaranteed seeds in the catalog so the explorer always has something
- * interesting to find, even when the synthetic catalog fills in the rest.
+ * interesting to find — including when the background catalog is
+ * unavailable, in which case (outside development) they are the whole sky.
  */
 export const KNOWN_ANOMALIES: CatalogStar[] = [
   {
@@ -149,32 +151,90 @@ export const KNOWN_ANOMALIES: CatalogStar[] = [
 ]
 
 /**
+ * @description What the rendered sky actually is, so the UI can say so
+ * (issue #39 — the sky must never be silently not-the-real-catalog):
+ * - `'real'`: the Hipparcos catalog from `/api/stars` (any VizieR front).
+ * - `'seeds-only'`: the catalog was unavailable outside development; the
+ *   sky holds ONLY the curated KNOWN_ANOMALIES seeds.
+ * - `'synthetic'`: the catalog was unavailable in development; the sky is
+ *   the seeds plus random synthetic fillers (dev-only stand-in).
+ */
+export type CatalogStatus = 'real' | 'seeds-only' | 'synthetic'
+
+/**
+ * @description Result of `fetchHipparcosCatalog`: the stars to render plus
+ * the provenance the loader and HUD need to label a degraded sky.
+ */
+export interface HipparcosCatalogResult {
+  stars: CatalogStar[]
+  status: CatalogStatus
+  /** VizieR front that served a real catalog (`'cds'` primary; `'cfa'`/`'idia'` mirrors). */
+  servedBy?: VizierHostId
+  /** True when the server fell back to an EXPIRED disk cache (still the real catalog). */
+  stale?: boolean
+  /** Why the catalog was not real (server error text or client fetch failure). */
+  error?: string
+}
+
+/**
  * @description Returns the catalog used by the renderer. Calls our own
  * `/api/stars` proxy so we hit VizieR server-side and avoid browser CORS.
- * If the proxy returns the fallback shape (or fails entirely) we fill the
- * sky with synthetic stars so the user always sees something to navigate.
- * @returns Catalog of known anomalies followed by either real Hipparcos
- * stars or synthetic fillers.
+ *
+ * When the proxy returns the fallback shape (or fails entirely), the result
+ * depends on the environment, mirroring `fetchLightcurve`'s rule that
+ * synthetic data is never shown outside development (issue #39):
+ * - `NODE_ENV === 'development'` → seeds + synthetic fillers, status
+ *   `'synthetic'` (the HUD labels it "SYNTHETIC SKY (dev only)");
+ * - anywhere else (production, test, unset) → the curated seeds ONLY,
+ *   status `'seeds-only'` (the HUD says the catalog is unavailable).
+ * `NODE_ENV` is read at call time.
+ * @returns The stars to render plus their provenance.
  */
-export async function fetchHipparcosCatalog(): Promise<CatalogStar[]> {
+export async function fetchHipparcosCatalog(): Promise<HipparcosCatalogResult> {
   try {
     const res = await fetch('/api/stars')
     if (!res.ok) throw new Error(`stars proxy returned ${res.status}`)
-    const data = (await res.json()) as { stars: CatalogStar[]; source: 'real' | 'fallback' }
-    // Real responses already include KNOWN_ANOMALIES + ~5000 Hipparcos stars.
-    // Fallback responses are just KNOWN_ANOMALIES — pad with synthetic fillers
-    // so the sky doesn't look empty.
-    if (data.source === 'real') return data.stars
-    return generateSyntheticCatalog()
-  } catch {
-    return generateSyntheticCatalog()
+    const data = (await res.json()) as {
+      stars: CatalogStar[]
+      source: 'real' | 'fallback'
+      servedBy?: VizierHostId
+      stale?: boolean
+      error?: string
+    }
+    // Real responses already include KNOWN_ANOMALIES + ~118k Hipparcos stars.
+    if (data.source === 'real') {
+      return {
+        stars: data.stars,
+        status: 'real',
+        servedBy: data.servedBy,
+        ...(data.stale ? { stale: true } : {}),
+      }
+    }
+    return catalogFallback(data.error ?? 'star catalog unavailable')
+  } catch (e) {
+    return catalogFallback(e instanceof Error ? e.message : String(e))
   }
+}
+
+/**
+ * @description The non-real catalog, gated on `NODE_ENV` exactly like the
+ * light-curve fallback: synthetic fillers ONLY in development; the curated
+ * seeds alone everywhere else.
+ * @param error Why the real catalog could not be used.
+ * @returns The fallback stars and their status.
+ */
+function catalogFallback(error: string): HipparcosCatalogResult {
+  if (process.env.NODE_ENV === 'development') {
+    return { stars: generateSyntheticCatalog(), status: 'synthetic', error }
+  }
+  return { stars: [...KNOWN_ANOMALIES], status: 'seeds-only', error }
 }
 
 /**
  * @description Builds an ~8000-star synthetic catalog with uniformly random sky positions
  * and plausible magnitudes/colors. KNOWN_ANOMALIES is prepended so they
- * always appear regardless of seeding.
+ * always appear regardless of seeding. Development-only: reachable solely
+ * through `catalogFallback` when `NODE_ENV === 'development'`.
  * @returns Combined catalog (known anomalies first, then synthetic fillers).
  */
 function generateSyntheticCatalog(): CatalogStar[] {

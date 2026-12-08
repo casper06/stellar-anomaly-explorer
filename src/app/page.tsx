@@ -16,7 +16,13 @@ import type { CurvePattern } from '@/lib/curveClassifier'
 
 const StarField = dynamic(() => import('@/components/StarField'), { ssr: false })
 
-type LoadState = 'pending' | 'ready' | 'failed'
+/**
+ * @description One loader line's state. `degraded` (issue #39) = the fetch
+ * resolved but did NOT produce the real catalog (curated seeds only, or the
+ * dev-only synthetic sky) — distinct from `ready` so the loader never shows
+ * a ✓ for a sky that isn't the real one.
+ */
+type LoadState = 'pending' | 'ready' | 'degraded' | 'failed'
 
 /**
  * @description Orchestrates the three parallel catalog fetches (Hipparcos
@@ -44,6 +50,7 @@ export default function Home() {
   const setToiCount = useStore(s => s.setToiCount)
   const setToiError = useStore(s => s.setToiError)
   const setAnomalyStars = useStore(s => s.setAnomalyStars)
+  const setCatalogStatus = useStore(s => s.setCatalogStatus)
   const hydratePersistedSets = useStore(s => s.hydratePersistedSets)
   const setClassifiedPatterns = useStore(s => s.setClassifiedPatterns)
 
@@ -87,8 +94,12 @@ export default function Home() {
     hipparcosPromise.then(
       catalog => {
         if (cancelled) return
-        setStars(catalog)
-        setHipparcosState('ready')
+        setStars(catalog.stars)
+        setCatalogStatus(catalog.status)
+        if (catalog.status !== 'real') {
+          console.error(`[stars] catalog ${catalog.status}: ${catalog.error ?? 'unknown reason'}`)
+        }
+        setHipparcosState(catalog.status === 'real' ? 'ready' : 'degraded')
       },
       () => { if (!cancelled) setHipparcosState('failed') },
     )
@@ -104,13 +115,13 @@ export default function Home() {
         if (cancelled) return
 
         // KOI status reporting + merge
-        let working: CatalogStar[] = hipparcos
+        let working: CatalogStar[] = hipparcos.stars
         let koiCount = 0
         if (koi.source === 'unavailable') {
           setKoiState('failed')
           setKoiError(koi.error ?? 'KOI catalog unavailable')
         } else {
-          const koiMerge = mergeKoiIntoHipparcos(hipparcos, koi.rows)
+          const koiMerge = mergeKoiIntoHipparcos(hipparcos.stars, koi.rows)
           working = koiMerge.stars
           koiCount = koiMerge.koiCount
           setKoiState('ready')
@@ -155,7 +166,7 @@ export default function Home() {
     )
 
     return () => { cancelled = true }
-  }, [setKoiCount, setKoiError, setToiCount, setToiError, setAnomalyStars])
+  }, [setKoiCount, setKoiError, setToiCount, setToiError, setAnomalyStars, setCatalogStatus])
 
   // Show the loader until Hipparcos is at least resolved. KOI/TOI can
   // continue loading in the background; the sky renders with just
@@ -196,20 +207,24 @@ export default function Home() {
  * dimmer text once the load is `ready` or `failed` so the user can see
  * progress without having to read carefully. `failed` gets a small
  * "(unavailable)" tag rather than vanishing entirely — important for
- * mission catalogs since the sky still works without them.
+ * mission catalogs since the sky still works without them. `degraded`
+ * (issue #39) gets its own amber "(degraded)" tag and NEVER the ✓: the
+ * fetch resolved, but not with the real catalog.
  * @param label All-caps copy describing what's loading.
  * @param state Current state of this load.
+ * @returns One loader row.
  */
 function LoaderLine({ label, state }: { label: string; state: LoadState }) {
   const color =
     state === 'ready' ? 'rgba(255,255,255,0.3)'
-    : state === 'failed' ? 'rgba(244,162,97,0.7)'
+    : state === 'failed' || state === 'degraded' ? 'rgba(244,162,97,0.7)'
     : 'rgba(255,255,255,0.7)'
   return (
     <div style={{ fontSize: 11, color, letterSpacing: 3, display: 'flex', alignItems: 'center', gap: 8 }}>
       <span>{label}</span>
       {state === 'pending' && <span style={{ opacity: 0.5 }}>…</span>}
       {state === 'ready' && <span style={{ opacity: 0.5 }}>✓</span>}
+      {state === 'degraded' && <span style={{ opacity: 0.8, fontSize: 9 }}>(degraded)</span>}
       {state === 'failed' && <span style={{ opacity: 0.7, fontSize: 9 }}>(unavailable)</span>}
     </div>
   )

@@ -26,9 +26,10 @@
  *
  * Run via `npm run test:unit`.
  */
-import { describe, it } from 'node:test'
+import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  fetchHipparcosCatalog,
   mergeKoiIntoHipparcos,
   mergeToiIntoCatalog,
   KNOWN_ANOMALIES,
@@ -359,5 +360,100 @@ describe('KNOWN_ANOMALIES seeds through the merges', () => {
       assert.equal(found.anomalyScore, original.anomalyScore, `${original.id} score untouched`)
       assert.equal(found.source, undefined, `${original.id} gains no mission tag`)
     }
+  })
+})
+
+/**
+ * @description `fetchHipparcosCatalog`'s fallback gate (issue #39) — the
+ * catalog half of the project's "no silent synthetic data" rule, mirroring
+ * `fetchLightcurve`: synthetic fillers (`SYN*` ids) may appear ONLY when
+ * `NODE_ENV === 'development'`. Production, test and an UNSET `NODE_ENV`
+ * must yield the curated seeds alone with status `'seeds-only'`. Both
+ * failure shapes are pinned — the server's `source: 'fallback'` answer
+ * and a client-side fetch failure — because either one used to produce
+ * the random sky. Seams: `globalThis.fetch` is stubbed and `NODE_ENV` is
+ * read at call time; both are restored after each test.
+ */
+describe('fetchHipparcosCatalog — no synthetic sky outside development (issue #39)', () => {
+  const realFetch = globalThis.fetch
+  const realNodeEnv = process.env.NODE_ENV
+
+  /** @description Sets or clears NODE_ENV (typed read-only, but a plain env var at runtime). */
+  function setNodeEnv(value: string | undefined): void {
+    const env = process.env as Record<string, string | undefined>
+    if (value === undefined) delete env.NODE_ENV
+    else env.NODE_ENV = value
+  }
+
+  /** @description Stubs `/api/stars` with a JSON body, or makes the fetch reject. */
+  function stubStars(response: unknown | 'throw'): void {
+    globalThis.fetch = (async () => {
+      if (response === 'throw') throw new Error('simulated network failure')
+      return new Response(JSON.stringify(response), { status: 200 })
+    }) as typeof fetch
+  }
+
+  const FALLBACK = { stars: KNOWN_ANOMALIES, source: 'fallback', error: 'CDS: HTTP 404; CfA: down; IDIA: down' }
+  const synCount = (stars: CatalogStar[]) => stars.filter(s => s.id.startsWith('SYN')).length
+
+  afterEach(() => {
+    globalThis.fetch = realFetch
+    setNodeEnv(realNodeEnv)
+  })
+
+  for (const env of ['production', 'test', undefined]) {
+    const label = env ?? '<unset>'
+    it(`NODE_ENV=${label}: a server fallback yields the seeds ONLY (no SYN* stars), status seeds-only`, async () => {
+      setNodeEnv(env)
+      stubStars(FALLBACK)
+      const result = await fetchHipparcosCatalog()
+      assert.equal(result.status, 'seeds-only')
+      assert.equal(synCount(result.stars), 0, 'no synthetic stars outside development')
+      assert.deepEqual(result.stars.map(s => s.id), KNOWN_ANOMALIES.map(s => s.id))
+      assert.match(result.error ?? '', /CDS: HTTP 404/, 'the server error is carried through')
+    })
+
+    it(`NODE_ENV=${label}: a client fetch failure also yields the seeds ONLY`, async () => {
+      setNodeEnv(env)
+      stubStars('throw')
+      const result = await fetchHipparcosCatalog()
+      assert.equal(result.status, 'seeds-only')
+      assert.equal(synCount(result.stars), 0)
+    })
+  }
+
+  it('NODE_ENV=development: a fallback yields the labeled synthetic sky (seeds + SYN* fillers)', async () => {
+    setNodeEnv('development')
+    stubStars(FALLBACK)
+    const result = await fetchHipparcosCatalog()
+    assert.equal(result.status, 'synthetic', 'the dev stand-in is labeled synthetic')
+    assert.ok(synCount(result.stars) > 1000, 'synthetic fillers present in development')
+    assert.deepEqual(
+      result.stars.slice(0, KNOWN_ANOMALIES.length).map(s => s.id),
+      KNOWN_ANOMALIES.map(s => s.id),
+      'seeds still first',
+    )
+  })
+
+  it('a real response is passed through untouched with its servedBy (any NODE_ENV)', async () => {
+    for (const env of ['production', 'development']) {
+      setNodeEnv(env)
+      const real = [...KNOWN_ANOMALIES, { ...KNOWN_ANOMALIES[0], id: 'HIP1', name: 'HIP 1' }]
+      stubStars({ stars: real, source: 'real', servedBy: 'cfa' })
+      const result = await fetchHipparcosCatalog()
+      assert.equal(result.status, 'real')
+      assert.equal(result.servedBy, 'cfa')
+      assert.equal(result.stale, undefined)
+      assert.equal(result.stars.length, real.length)
+      assert.equal(synCount(result.stars), 0)
+    }
+  })
+
+  it('a stale real response stays real and carries stale:true', async () => {
+    setNodeEnv('production')
+    stubStars({ stars: KNOWN_ANOMALIES, source: 'real', servedBy: 'cds', stale: true, error: 'all fronts down' })
+    const result = await fetchHipparcosCatalog()
+    assert.equal(result.status, 'real')
+    assert.equal(result.stale, true)
   })
 })

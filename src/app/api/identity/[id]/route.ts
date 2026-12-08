@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promises as fs } from 'node:fs'
-import { simbadIdsQueryUrl } from '@/lib/externalEndpoints'
+import { simbadIdsQueryUrl, SIMBAD_HOSTS, type SimbadHost, type SimbadHostId } from '@/lib/externalEndpoints'
 import { parseSimbadIdentityResponse, type SimbadIdentity } from '@/lib/simbadIds'
 
 /**
@@ -33,7 +33,17 @@ import { parseSimbadIdentityResponse, type SimbadIdentity } from '@/lib/simbadId
  *
  * Rate posture: one query per user click (~0.3–2.4 s measured), orders
  * of magnitude under CDS's ~5–10 queries/second blacklist threshold.
- * Never batch through this route without throttling.
+ * Never batch through this route without throttling. The mirror fallback
+ * below adds at most ONE extra query per click, and only when the primary
+ * failed.
+ *
+ * Mirror fallback (issue #39): the identical ADQL is tried on each front in
+ * `SIMBAD_HOSTS` (CDS, then the CfA mirror), body-sniffing every response —
+ * the CDS outage page is HTML, which must count as a FAILURE (try the next
+ * front), never as a miss. Only a well-formed JSON envelope with zero rows
+ * is a miss, and only a miss is cached as `identity: null`. The response
+ * and cache entry are LABELED with the front that served them
+ * (`servedBy`) — the Gaia ESAC → AIP pattern.
  */
 
 /**
@@ -50,8 +60,12 @@ import { parseSimbadIdentityResponse, type SimbadIdentity } from '@/lib/simbadId
  * that a clean one-time refetch instead of a silent orphan: v1 files
  * are simply never read again. They age out with the tmpdir; nothing
  * reads or serves them in the meantime.
+ *
+ * v3 (issue #39): entries record `servedBy`, the SIMBAD front that
+ * produced them. v2 entries carry no label, so they are refetched rather
+ * than served unlabeled — and never used as the stale fallback.
  */
-const CACHE_SCHEMA_VERSION = 2
+const CACHE_SCHEMA_VERSION = 3
 
 /** @description Identifier freshness bound: 30 days (see policy note above). */
 const DISK_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -83,6 +97,8 @@ interface IdentityCacheEntry {
   /** Epoch ms of the upstream SIMBAD fetch that produced this entry. */
   fetchedAt: number
   identity: SimbadIdentity | null
+  /** Which SIMBAD front produced this entry (audit trail for the mirror). */
+  servedBy: SimbadHostId
 }
 
 /**
@@ -90,13 +106,14 @@ interface IdentityCacheEntry {
  * `real`/`cached` means SIMBAD was successfully consulted and does not
  * know the object — distinct from `unavailable` (we could not ask).
  * `stale: true` marks an expired cache entry served because the live
- * refetch failed.
+ * refetch failed. `servedBy` names the SIMBAD front.
  */
 interface IdentityResponse {
   source: 'real' | 'cached' | 'unavailable'
   identity: SimbadIdentity | null
   /** Epoch ms of the upstream fetch that produced `identity` (0 for unavailable). */
   fetchedAt: number
+  servedBy?: SimbadHostId
   stale?: boolean
   error?: string
 }
@@ -156,7 +173,12 @@ async function readIdentityCache(
       console.error(`${tag} cache schema v${parsed.schemaVersion} ≠ v${CACHE_SCHEMA_VERSION}; treating as miss`)
       return null
     }
-    if (typeof parsed.fetchedAt !== 'number' || !(parsed.fetchedAt > 0) || parsed.identity === undefined) {
+    if (
+      typeof parsed.fetchedAt !== 'number' ||
+      !(parsed.fetchedAt > 0) ||
+      parsed.identity === undefined ||
+      !SIMBAD_HOSTS.some(h => h.id === parsed.servedBy)
+    ) {
       console.error(`${tag} cache entry malformed; treating as miss`)
       return null
     }
@@ -177,11 +199,17 @@ async function readIdentityCache(
  * (temp + rename, the app-wide pattern).
  * @param id App-form star id.
  * @param identity Parsed identity, or null for a confirmed miss.
+ * @param servedBy Which SIMBAD front produced it.
  * @param tag Log prefix.
  * @returns The recorded fetchedAt timestamp.
  */
-async function writeIdentityCache(id: string, identity: SimbadIdentity | null, tag: string): Promise<number> {
-  const entry: IdentityCacheEntry = { schemaVersion: CACHE_SCHEMA_VERSION, fetchedAt: Date.now(), identity }
+async function writeIdentityCache(
+  id: string,
+  identity: SimbadIdentity | null,
+  servedBy: SimbadHostId,
+  tag: string,
+): Promise<number> {
+  const entry: IdentityCacheEntry = { schemaVersion: CACHE_SCHEMA_VERSION, fetchedAt: Date.now(), identity, servedBy }
   const file = cacheFileFor(id)
   const tmp = `${file}.${process.pid}.tmp`
   try {
@@ -196,44 +224,84 @@ async function writeIdentityCache(id: string, identity: SimbadIdentity | null, t
 }
 
 /**
- * @description Fetches and parses one star's identity from the live
- * SIMBAD TAP service. Distinguishes the VOTable XML error envelope
- * (SIMBAD returns it for query errors even with `FORMAT=json`) from a
- * JSON contract violation so the log line is actionable.
+ * @description Fetches and parses one star's identity from ONE SIMBAD TAP
+ * front, body-sniffing the response. A non-2xx status, an HTML page (the
+ * CDS outage page, issue #39 — at ANY status), a non-JSON body, or a JSON
+ * body that violates the measured contract is a FAILURE. Only a well-formed
+ * envelope is data; a well-formed envelope with zero rows is a genuine miss
+ * (`identity: null`). Distinguishes the VOTable XML error envelope (SIMBAD
+ * returns it for query errors even with `FORMAT=json`) from an outage page
+ * so the log line is actionable.
  * @param id App-form star id (passed verbatim — SIMBAD's identifier
  * matching is whitespace-normalized, measured 2026-07-17).
+ * @param host The SIMBAD front to query.
  * @param tag Log prefix.
  * @returns The identity (null = not in SIMBAD) or a short error tag.
  */
 async function fetchFromSimbad(
   id: string,
+  host: SimbadHost,
   tag: string,
 ): Promise<{ identity: SimbadIdentity | null } | { error: string }> {
   try {
-    console.error(`${tag} querying SIMBAD TAP…`)
-    const res = await fetch(simbadIdsQueryUrl(id), { signal: AbortSignal.timeout(20000) })
+    console.error(`${tag} querying SIMBAD TAP (${host.label})…`)
+    const res = await fetch(simbadIdsQueryUrl(id, host.syncUrl), { signal: AbortSignal.timeout(20000) })
+    const text = await res.text().catch(() => '')
+    const html = /^\s*<(!doctype\s+html|html)\b/i.test(text) || /<html[\s>]/i.test(text.slice(0, 2048))
     if (!res.ok) {
-      const body = await res.text().catch(() => '<unreadable>')
-      console.error(`${tag} SIMBAD HTTP ${res.status}; body (first 300): ${body.slice(0, 300)}`)
-      return { error: `SIMBAD returned HTTP ${res.status}` }
+      console.error(`${tag} SIMBAD ${host.label} HTTP ${res.status}; body (first 300): ${text.slice(0, 300)}`)
+      return { error: `HTTP ${res.status}${html ? ' (HTML outage page)' : ''}` }
     }
-    const text = await res.text()
+    if (html) {
+      console.error(`${tag} SIMBAD ${host.label} HTTP 200 but body is HTML (outage?): ${text.slice(0, 160)}`)
+      return { error: 'HTTP 200 but the body is an HTML page (outage?), not JSON' }
+    }
     let body: unknown
     try {
       body = JSON.parse(text)
     } catch {
       // Query errors arrive as a VOTable XML envelope even with FORMAT=json.
       const votableError = /QUERY_STATUS[^>]*ERROR/.test(text)
-      console.error(`${tag} SIMBAD non-JSON response${votableError ? ' (VOTable error envelope)' : ''}: ${text.slice(0, 300)}`)
-      return { error: votableError ? 'SIMBAD rejected the query (VOTable error envelope)' : 'SIMBAD response was not JSON' }
+      console.error(`${tag} SIMBAD ${host.label} non-JSON response${votableError ? ' (VOTable error envelope)' : ''}: ${text.slice(0, 300)}`)
+      return { error: votableError ? 'rejected the query (VOTable error envelope)' : 'response was not JSON' }
     }
+    // Throws on a malformed envelope / missing column → caught below as a
+    // FAILURE, so a contract change can never be cached as a miss.
     const identity = parseSimbadIdentityResponse(body)
-    console.error(`${tag} SIMBAD ${identity ? `resolved: ${identity.mainId} (${identity.allIds.length} ids)` : 'has no record (miss — cached)'}`)
+    console.error(
+      `${tag} SIMBAD ${host.label} ${identity ? `resolved: ${identity.mainId} (${identity.allIds.length} ids)` : 'has no record (miss — cached)'}`,
+    )
     return { identity }
   } catch (e) {
-    console.error(`${tag} SIMBAD fetch failed:`, e)
+    console.error(`${tag} SIMBAD ${host.label} fetch failed:`, e)
     return { error: (e as Error).message ?? 'unknown error' }
   }
+}
+
+/**
+ * @description Tries each front in `SIMBAD_HOSTS` order (CDS, then CfA)
+ * until one gives a well-formed answer — a hit OR a genuine miss. A miss
+ * from a front that answered properly is final (it is SIMBAD's answer, not
+ * an outage), so it is NOT retried on the next front. Returns which front
+ * answered so the caller can LABEL the response.
+ * @param id Lookup key.
+ * @param tag Log prefix.
+ * @returns Identity (null = miss) + servedBy, or every front's error joined.
+ */
+async function fetchWithMirrorFallback(
+  id: string,
+  tag: string,
+): Promise<{ identity: SimbadIdentity | null; servedBy: SimbadHostId } | { error: string }> {
+  const errors: string[] = []
+  for (const host of SIMBAD_HOSTS) {
+    const result = await fetchFromSimbad(id, host, tag)
+    if ('identity' in result) {
+      if (errors.length > 0) console.error(`${tag} served by SIMBAD mirror ${host.label} after: ${errors.join('; ')}`)
+      return { identity: result.identity, servedBy: host.id }
+    }
+    errors.push(`${host.label}: ${result.error}`)
+  }
+  return { error: `SIMBAD ${errors.join('; ')}` }
 }
 
 /**
@@ -261,31 +329,36 @@ export async function GET(
 
   const cached = await readIdentityCache(id, tag)
   if (cached && cached.ageMs <= DISK_CACHE_TTL_MS) {
-    console.error(`${tag} cache HIT (age ${Math.round(cached.ageMs / 3600000)}h)`)
+    console.error(`${tag} cache HIT (age ${Math.round(cached.ageMs / 3600000)}h, servedBy ${cached.entry.servedBy})`)
     return NextResponse.json<IdentityResponse>({
       source: 'cached',
       identity: cached.entry.identity,
       fetchedAt: cached.entry.fetchedAt,
+      servedBy: cached.entry.servedBy,
     })
   }
 
-  const result = await fetchFromSimbad(id, tag)
+  const result = await fetchWithMirrorFallback(id, tag)
   if ('identity' in result) {
-    const fetchedAt = await writeIdentityCache(id, result.identity, tag)
+    const fetchedAt = await writeIdentityCache(id, result.identity, result.servedBy, tag)
     return NextResponse.json<IdentityResponse>({
       source: 'real',
       identity: result.identity,
       fetchedAt,
+      servedBy: result.servedBy,
     })
   }
 
-  // Live fetch failed — an expired same-version entry beats nothing.
+  // Live fetch failed on every front — an expired same-version entry beats
+  // nothing. An outage is NEVER written to the cache (only a well-formed
+  // answer reaches writeIdentityCache above).
   if (cached) {
     console.error(`${tag} serving EXPIRED cache (age ${Math.round(cached.ageMs / 86400000)}d) after fetch failure`)
     return NextResponse.json<IdentityResponse>({
       source: 'cached',
       identity: cached.entry.identity,
       fetchedAt: cached.entry.fetchedAt,
+      servedBy: cached.entry.servedBy,
       stale: true,
       error: result.error,
     })

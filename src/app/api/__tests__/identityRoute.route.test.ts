@@ -64,8 +64,8 @@ function cacheFileFor(lookup: string): string {
 
 const CACHE_FILE = cacheFileFor(STAR)
 
-/** @description Current cache schema version (bumped to 2 for normalized keys). */
-const SCHEMA_VERSION = 2
+/** @description Current cache schema version (2 = normalized keys; 3 = `servedBy` label, issue #39). */
+const SCHEMA_VERSION = 3
 
 const DAY = 24 * 3600 * 1000
 
@@ -94,10 +94,19 @@ async function call(id: string): Promise<{ status: number; body: Record<string, 
   return { status: res.status, body: await res.json() }
 }
 
-/** @description Writes the route's cache file with a controlled age and version. */
-async function writeCache(identity: unknown, ageMs: number, schemaVersion = SCHEMA_VERSION): Promise<void> {
+/** @description Writes the route's cache file with a controlled age, version and served-by front. */
+async function writeCache(
+  identity: unknown,
+  ageMs: number,
+  schemaVersion = SCHEMA_VERSION,
+  servedBy = 'cds',
+): Promise<void> {
   await fs.mkdir(CACHE_DIR, { recursive: true })
-  await fs.writeFile(CACHE_FILE, JSON.stringify({ schemaVersion, fetchedAt: Date.now() - ageMs, identity }), 'utf8')
+  await fs.writeFile(
+    CACHE_FILE,
+    JSON.stringify({ schemaVersion, fetchedAt: Date.now() - ageMs, identity, servedBy }),
+    'utf8',
+  )
 }
 
 /** @description Fetch stub: counts calls; serves a fixed body or rejects. */
@@ -290,5 +299,137 @@ describe('identity route — name lookups (phase B3 mechanism (b))', () => {
       assert.equal(status, 400, `${JSON.stringify(bad)} must be rejected`)
     }
     assert.equal(fetchStub.called, 0, 'no rejected input reached the network')
+  })
+})
+
+/**
+ * @description Excerpt of the real CDS outage page (issue #39), served
+ * since 2026-11-09 for every SIMBAD/VizieR path as an HTTP 404
+ * `text/html` document. Captured 2026-12-07.
+ */
+const CDS_OUTAGE_HTML =
+  '<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n' +
+  '  <title>Page unavailable — CDS</title>\n</head>\n<body>\n' +
+  '  <h1>404</h1><p>This page is currently unavailable.</p>\n</body>\n</html>\n'
+
+/** @description One front's stubbed behavior: a JSON body, an HTML page at a status, or down. */
+type FrontPlan = { json: unknown } | { html: string; status: number } | 'down'
+
+/**
+ * @description Host-dispatching fetch stub for the mirror tests: routes
+ * each request by origin (CDS `simbad.cds.unistra.fr` vs CfA
+ * `simbad.cfa.harvard.edu`) and records which fronts were queried.
+ */
+class MirrorStub {
+  calls: string[] = []
+  private original = globalThis.fetch
+  install(plan: { cds: FrontPlan; cfa: FrontPlan }): void {
+    this.calls = []
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input)
+      const front = url.includes('simbad.cfa.harvard.edu') ? 'cfa' : url.includes('simbad.cds.unistra.fr') ? 'cds' : null
+      if (front === null) throw new Error(`unexpected host in ${url}`)
+      this.calls.push(front)
+      const p = plan[front]
+      if (p === 'down') throw new Error(`simulated ${front} network failure`)
+      if ('html' in p) return new Response(p.html, { status: p.status, headers: { 'content-type': 'text/html' } })
+      return new Response(JSON.stringify(p.json), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as typeof fetch
+  }
+  restore(): void {
+    globalThis.fetch = this.original
+  }
+}
+
+/**
+ * @description Mirror fallback (issue #39): the identical query is tried on
+ * CDS, then the CfA mirror; the CDS HTML outage page is a FAILURE, never a
+ * miss; a genuine miss stays a cached miss; an outage is never cached.
+ */
+describe('identity route — CDS → CfA mirror fallback (issue #39)', () => {
+  const mirror = new MirrorStub()
+  afterEach(() => mirror.restore())
+
+  it('CDS outage (HTML 404) + CfA hit → real, servedBy cfa, persisted with the label', async () => {
+    mirror.install({ cds: { html: CDS_OUTAGE_HTML, status: 404 }, cfa: { json: TABBY_BODY } })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'real')
+    assert.equal(body.servedBy, 'cfa', 'mirror substitution is labeled, never silent')
+    assert.equal((body.identity as Record<string, unknown>).tic, '185336364')
+    assert.deepEqual(mirror.calls, ['cds', 'cfa'], 'primary tried first, then the mirror')
+    const onDisk = JSON.parse(await fs.readFile(CACHE_FILE, 'utf8'))
+    assert.equal(onDisk.servedBy, 'cfa', 'served-by is persisted for the audit trail')
+    assert.equal(onDisk.schemaVersion, SCHEMA_VERSION)
+  })
+
+  it('an HTML outage page served with HTTP 200 is still a failure (body-sniff, not status-trust)', async () => {
+    mirror.install({ cds: { html: CDS_OUTAGE_HTML, status: 200 }, cfa: { json: TABBY_BODY } })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'real')
+    assert.equal(body.servedBy, 'cfa', 'a 200 HTML page must not be trusted as SIMBAD data')
+  })
+
+  it('CDS outage + CfA MISS → a genuine miss, cached as identity:null and served from disk next time', async () => {
+    mirror.install({ cds: { html: CDS_OUTAGE_HTML, status: 404 }, cfa: { json: MISS_BODY } })
+    const first = await call(STAR)
+    assert.equal(first.body.source, 'real')
+    assert.equal(first.body.identity, null, 'SIMBAD (mirror) consulted, object unknown')
+    assert.equal(first.body.servedBy, 'cfa')
+    const onDisk = JSON.parse(await fs.readFile(CACHE_FILE, 'utf8'))
+    assert.equal(onDisk.identity, null, 'the miss is cached')
+    assert.equal(onDisk.servedBy, 'cfa')
+    const callsAfterFirst = mirror.calls.length
+    const second = await call(STAR)
+    assert.equal(second.body.source, 'cached')
+    assert.equal(second.body.identity, null)
+    assert.equal(mirror.calls.length, callsAfterFirst, 'cached miss → no re-query')
+  })
+
+  it('a well-formed MISS from CDS is final — the mirror is not asked again', async () => {
+    mirror.install({ cds: { json: MISS_BODY }, cfa: { json: TABBY_BODY } })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'real')
+    assert.equal(body.identity, null)
+    assert.equal(body.servedBy, 'cds')
+    assert.deepEqual(mirror.calls, ['cds'], 'a miss is SIMBAD\'s answer, not an outage')
+  })
+
+  it('ALL fronts down → unavailable, and the outage is NOT cached as a miss', async () => {
+    mirror.install({ cds: { html: CDS_OUTAGE_HTML, status: 404 }, cfa: 'down' })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'unavailable')
+    assert.equal(body.identity, null)
+    assert.match(String(body.error), /CDS: HTTP 404 \(HTML outage page\).*CfA:/, 'both fronts named in the error')
+    await assert.rejects(fs.readFile(CACHE_FILE, 'utf8'), /ENOENT/, 'nothing was written to the cache')
+
+    // Proof the outage did not poison the cache: once a front recovers,
+    // the identity resolves instead of being served as a cached miss.
+    mirror.install({ cds: { json: TABBY_BODY }, cfa: 'down' })
+    const recovered = await call(STAR)
+    assert.equal(recovered.body.source, 'real')
+    assert.equal((recovered.body.identity as Record<string, unknown>).kic, '8462852')
+  })
+
+  it('ALL fronts down + an EXPIRED entry → stale fallback keeps the entry\'s servedBy', async () => {
+    const expired = { mainId: 'TYC 3162-665-1', otype: '*', ra: 1, dec: 2, kic: '8462852', tic: null, epic: null, hip: null, gaiaDr3: null, twoMass: null, tycho: null, commonNames: [], allIds: [] }
+    await writeCache(expired, 40 * DAY, SCHEMA_VERSION, 'cfa')
+    mirror.install({ cds: { html: CDS_OUTAGE_HTML, status: 404 }, cfa: 'down' })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'cached')
+    assert.equal(body.stale, true)
+    assert.equal(body.servedBy, 'cfa')
+  })
+
+  it('a current-version entry with no servedBy label is treated as a miss (refetched, never served unlabeled)', async () => {
+    await fs.mkdir(CACHE_DIR, { recursive: true })
+    await fs.writeFile(
+      CACHE_FILE,
+      JSON.stringify({ schemaVersion: SCHEMA_VERSION, fetchedAt: Date.now() - DAY, identity: null }),
+      'utf8',
+    )
+    mirror.install({ cds: { json: TABBY_BODY }, cfa: 'down' })
+    const { body } = await call(STAR)
+    assert.equal(body.source, 'real', 'unlabeled entry refetched')
+    assert.equal(body.servedBy, 'cds')
   })
 })

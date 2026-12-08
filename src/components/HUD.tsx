@@ -1,7 +1,7 @@
 'use client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useStore, type Star } from '@/lib/store'
-import { KNOWN_ANOMALIES } from '@/lib/starCatalog'
+import { KNOWN_ANOMALIES, type CatalogStatus } from '@/lib/starCatalog'
 import { ALL_QUADRANT_IDS, quadrantCenter } from '@/lib/quadrants'
 import StarSearch from './StarSearch'
 import TutorialLauncher from './Tutorial'
@@ -224,6 +224,7 @@ export default function HUD() {
     visitedIds,
     flaggedIds,
     classifiedPatterns,
+    catalogStatus,
   } = useStore()
 
   // Transient toast for "NO ANOMALIES IN VIEW" feedback. Local state with
@@ -479,6 +480,10 @@ export default function HUD() {
             meaningless. */}
         {anomalyStars.length > 0 && (
           <ProgressBar visited={countVisitedAnomalies(anomalyStars, visitedIds)} total={anomalyStars.length} />
+        )}
+        {/* Issue #39: a sky that is not the real catalog is never silent. */}
+        {catalogStatus !== null && catalogStatus !== 'real' && (
+          <CatalogStatusNotice status={catalogStatus} hasMissionCandidates={koiCount + toiCount > 0} />
         )}
       </div>
 
@@ -776,6 +781,63 @@ export default function HUD() {
  * noise.
  */
 const RADAR_LEGEND_FOV_CUTOFF = 55
+
+/**
+ * @description Persistent header notice shown whenever the rendered sky is
+ * NOT the real Hipparcos catalog (issue #39). Two variants, mirroring the
+ * catalog fallback rule in `fetchHipparcosCatalog`:
+ * - `'seeds-only'` (production / any non-dev build): the catalog could not
+ *   be fetched from any VizieR front, so the background sky is absent and
+ *   only the curated seeds (plus the Kepler/TESS candidates, when those
+ *   catalogs loaded) are shown.
+ * - `'synthetic'` (development only): the background stars are random
+ *   placeholders, labeled loudly so a dev screenshot is never mistaken for
+ *   the real sky.
+ * Never rendered for `'real'`. Not dismissible — it states a fact about
+ * what is on screen for as long as it is true.
+ * @param status Non-real catalog status.
+ * @param hasMissionCandidates Whether KOI/TOI candidates are in the sky.
+ * @returns A small amber notice row.
+ */
+function CatalogStatusNotice({
+  status,
+  hasMissionCandidates,
+}: {
+  status: Exclude<CatalogStatus, 'real'>
+  hasMissionCandidates: boolean
+}) {
+  const synthetic = status === 'synthetic'
+  const headline = synthetic ? 'SYNTHETIC SKY (DEV ONLY)' : 'STAR CATALOG UNAVAILABLE'
+  const detail = synthetic
+    ? 'Catalog fetch failed — background stars are random placeholders, not real data.'
+    : `Background stars not shown — ${KNOWN_ANOMALIES.length} curated stars` +
+      (hasMissionCandidates ? ' plus Kepler/TESS candidates' : '') +
+      ' only.'
+  return (
+    <div
+      data-testid="catalog-status-notice"
+      data-status={status}
+      role="status"
+      style={{
+        marginTop: 8,
+        display: 'inline-flex',
+        alignItems: 'baseline',
+        gap: 10,
+        maxWidth: '100%',
+        background: 'rgba(0,0,0,0.7)',
+        border: '1px solid rgba(244,162,97,0.5)',
+        borderRadius: 6,
+        padding: '5px 10px',
+        fontSize: 9,
+        letterSpacing: 1,
+        color: 'rgba(255,255,255,0.6)',
+      }}
+    >
+      <span style={{ color: '#f4a261', letterSpacing: 2, fontWeight: 700, whiteSpace: 'nowrap' }}>{headline}</span>
+      <span>{detail}</span>
+    </div>
+  )
+}
 
 /**
  * @description Legend for the sky-radar tint layer, shown in the

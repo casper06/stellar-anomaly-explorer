@@ -17,6 +17,12 @@ import assert from 'node:assert/strict'
 import {
   MAST_TAP_BASE,
   SIMBAD_TAP_SYNC_URL,
+  SIMBAD_HOSTS,
+  VIZIER_HOSTS,
+  VIZIER_HIP_URL,
+  VIZIER_HIP_PROBE_URL,
+  VIZIER_HIP_COLUMNS,
+  vizierHipUrl,
   mastTapQueryUrl,
   mastConeSearchUrl,
   resolveSegmentDownloadUrl,
@@ -270,5 +276,66 @@ describe('simbadIdsQueryUrl', () => {
   it('percent-encodes the query so spaces never reach the wire raw', () => {
     const url = simbadIdsQueryUrl("Boyajian's Star")
     assert.ok(!url.split('QUERY=')[1].includes(' '), 'no raw spaces in the encoded query')
+  })
+})
+
+/**
+ * @description Mirror host lists (issue #39). Order is load-bearing: the
+ * routes try fronts in list order and the FIRST entry is the primary, so a
+ * reorder would silently change which front production prefers.
+ */
+describe('VizieR mirror hosts', () => {
+  it('lists CDS first, then the CfA and IDIA mirrors', () => {
+    assert.deepEqual(VIZIER_HOSTS.map(h => h.id), ['cds', 'cfa', 'idia'])
+    assert.deepEqual(VIZIER_HOSTS.map(h => h.origin), [
+      'https://vizier.cds.unistra.fr',
+      'https://vizier.cfa.harvard.edu',
+      'https://vizier.idia.ac.za',
+    ])
+  })
+
+  it('keeps the CDS production URL byte-identical to the pre-#39 constant', () => {
+    assert.equal(
+      VIZIER_HIP_URL,
+      'https://vizier.cds.unistra.fr/viz-bin/asu-tsv?-source=I/239/hip_main&-out=HIP,RAICRS,DEICRS,Vmag,B-V&-out.max=130000&-oc.form=dec',
+    )
+    assert.equal(
+      VIZIER_HIP_PROBE_URL,
+      'https://vizier.cds.unistra.fr/viz-bin/asu-tsv?-source=I/239/hip_main&-out=HIP,RAICRS,DEICRS,Vmag,B-V&-out.max=5&-oc.form=dec',
+    )
+  })
+
+  it('sends the SAME path and query string to every front — only the origin differs', () => {
+    const pathAndQuery = (u: string) => u.slice(new URL(u).origin.length)
+    const reference = pathAndQuery(VIZIER_HIP_URL)
+    for (const host of VIZIER_HOSTS) {
+      const url = vizierHipUrl(host.origin, 130000)
+      assert.equal(new URL(url).origin, host.origin)
+      assert.equal(pathAndQuery(url), reference, `${host.label} gets the identical query`)
+    }
+  })
+
+  it('expects exactly the five requested columns, in request order', () => {
+    assert.deepEqual([...VIZIER_HIP_COLUMNS], ['HIP', 'RAICRS', 'DEICRS', 'Vmag', 'B-V'])
+    const out = decodeURIComponent(VIZIER_HIP_URL).match(/-out=([^&]+)/)?.[1]
+    assert.equal(out, VIZIER_HIP_COLUMNS.join(','), 'the expected header IS the -out list')
+  })
+})
+
+describe('SIMBAD mirror hosts', () => {
+  it('lists CDS first, then the CfA mirror (the host verified live 2026-12-07)', () => {
+    assert.deepEqual(SIMBAD_HOSTS.map(h => h.id), ['cds', 'cfa'])
+    assert.equal(SIMBAD_HOSTS[0].syncUrl, SIMBAD_TAP_SYNC_URL)
+    assert.equal(SIMBAD_HOSTS[1].syncUrl, 'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync')
+  })
+
+  it('builds an identical query on every front — only the sync URL differs', () => {
+    const primary = simbadIdsQueryUrl("Boyajian's Star")
+    assert.equal(simbadIdsQueryUrl("Boyajian's Star", SIMBAD_TAP_SYNC_URL), primary, 'default = CDS primary')
+    for (const host of SIMBAD_HOSTS) {
+      const url = simbadIdsQueryUrl("Boyajian's Star", host.syncUrl)
+      assert.ok(url.startsWith(`${host.syncUrl}?`))
+      assert.equal(new URL(url).search, new URL(primary).search, `${host.label} gets the identical ADQL`)
+    }
   })
 })

@@ -12,7 +12,8 @@
  *
  * Eight external contracts are represented, matching the eight health
  * checks:
- *   1. VizieR (Hipparcos catalog)                → `VIZIER_HIP_URL`
+ *   1. VizieR (Hipparcos catalog)                → `VIZIER_HOSTS` + `vizierHipUrl()`
+ *      — CDS primary, CfA and IDIA mirrors (issue #39).
  *   2. NASA Exoplanet Archive KOI (Kepler)       → `KOI_TAP_URL`
  *   3. NASA Exoplanet Archive TOI (TESS)         → `TOI_TAP_URL`
  *   4. MAST VO-TAP obscore (segment discovery)   → `mastTapQueryUrl()`
@@ -23,35 +24,98 @@
  *      Monitored since BEFORE the TESS path shipped, per the
  *      never-build-on-an-unwatched-assumption rule.
  *   7. SIMBAD TAP identity resolution            → `simbadIdsQueryUrl()`
- *      — used by /api/identity's cross-identifier lookup.
+ *      — used by /api/identity's cross-identifier lookup; CDS primary,
+ *      CfA mirror (`SIMBAD_HOSTS`, issue #39).
  *   8. Gaia DR3 TAP `gaia_source`                → `gaiaSourceQueryUrl()`
  *      — used by /api/gaia's descriptive engine (RUWE + RV-variability +
  *      phot-variable reading). The health check body-sniffs for the C1
  *      HTTP-200-HTML outage mode, not just the status code.
  */
 
-/**
- * @description VizieR query for the Hipparcos main catalog (I/239/hip_main).
- * Uses `/viz-bin/asu-tsv` (the older `/viz-bin/TSV` path 404s as of
- * 2026-07). Position columns are the catalog-native ICRS degrees
- * (`RAICRS`/`DEICRS`). This is the FULL-catalog variant: no `Vmag`
- * ceiling, so all ~118,000 Hipparcos entries are requested. `-out.max`
- * is set well above the catalog size so VizieR doesn't truncate.
- */
-export const VIZIER_HIP_URL =
-  'https://vizier.cds.unistra.fr/viz-bin/asu-tsv?-source=I/239/hip_main&-out=HIP,RAICRS,DEICRS,Vmag,B-V&-out.max=130000&-oc.form=dec'
+/** @description Which VizieR front served a Hipparcos response. Labeled, never silent. */
+export type VizierHostId = 'cds' | 'cfa' | 'idia'
+
+/** @description One VizieR front: its served-by id, a log label, and its origin. */
+export interface VizierHost {
+  id: VizierHostId
+  label: string
+  origin: string
+}
 
 /**
- * @description A cheap VizieR probe URL used ONLY by the health check —
- * same endpoint, same source, but capped to a handful of rows so the
- * check is fast and doesn't pull the whole 118k catalog. If this returns
- * a well-formed TSV with the required columns, the full query will too.
+ * @description VizieR fronts in the order /api/stars (and health check 1)
+ * try them: the CDS primary, then the official mirrors CDS itself lists on
+ * its outage page. Issue #39: CDS has been offline since a 2026-11-09
+ * cybersecurity incident, serving an HTML "Page unavailable" 404 for every
+ * `/viz-bin/` path, while CfA and IDIA answer the IDENTICAL path + query
+ * with the same columns (measured 2026-12-07: CfA served all 118,218 rows
+ * of the full pull in 3.0 s). Only the origin differs between fronts, so
+ * the same parser covers all three; the route labels which one served
+ * (`servedBy`), exactly like the Gaia ESAC → AIP fallback.
  */
-export const VIZIER_HIP_PROBE_URL =
-  'https://vizier.cds.unistra.fr/viz-bin/asu-tsv?-source=I/239/hip_main&-out=HIP,RAICRS,DEICRS,Vmag,B-V&-out.max=5&-oc.form=dec'
+export const VIZIER_HOSTS: readonly VizierHost[] = [
+  { id: 'cds', label: 'CDS', origin: 'https://vizier.cds.unistra.fr' },
+  { id: 'cfa', label: 'CfA', origin: 'https://vizier.cfa.harvard.edu' },
+  { id: 'idia', label: 'IDIA', origin: 'https://vizier.idia.ac.za' },
+]
+
+/**
+ * @description Builds the Hipparcos main-catalog (I/239/hip_main) query
+ * URL for one VizieR front. Uses `/viz-bin/asu-tsv` (the older
+ * `/viz-bin/TSV` path 404s as of 2026-07). Position columns are the
+ * catalog-native ICRS degrees (`RAICRS`/`DEICRS`). Path and query string
+ * are identical on every front; only the origin changes.
+ * @param origin Front origin, e.g. `https://vizier.cfa.harvard.edu`.
+ * @param maxRows `-out.max` row cap.
+ * @returns Fully-formed GET URL.
+ */
+export function vizierHipUrl(origin: string, maxRows: number): string {
+  return `${origin}/viz-bin/asu-tsv?-source=I/239/hip_main&-out=HIP,RAICRS,DEICRS,Vmag,B-V&-out.max=${maxRows}&-oc.form=dec`
+}
+
+/**
+ * @description `-out.max` for the production pull: the FULL catalog, no
+ * `Vmag` ceiling, set well above the ~118,000 Hipparcos entries so VizieR
+ * doesn't truncate.
+ */
+export const VIZIER_HIP_MAX_ROWS = 130000
+
+/** @description `-out.max` for the health-check probe: a handful of rows, fast. */
+export const VIZIER_HIP_PROBE_MAX_ROWS = 5
+
+/**
+ * @description Full-catalog URL on the CDS primary (the first entry of
+ * `VIZIER_HOSTS`). Kept as a named constant for references and tests; the
+ * route iterates `VIZIER_HOSTS` with `vizierHipUrl` instead.
+ */
+export const VIZIER_HIP_URL = vizierHipUrl(VIZIER_HOSTS[0].origin, VIZIER_HIP_MAX_ROWS)
+
+/**
+ * @description A cheap VizieR probe URL on the CDS primary, capped to a
+ * handful of rows. The health check builds the same probe for every front
+ * in `VIZIER_HOSTS` via `vizierHipUrl`.
+ */
+export const VIZIER_HIP_PROBE_URL = vizierHipUrl(VIZIER_HOSTS[0].origin, VIZIER_HIP_PROBE_MAX_ROWS)
 
 /** @description Columns the Hipparcos TSV parser requires, by VizieR name. */
 export const VIZIER_REQUIRED_COLUMNS = ['HIP', 'RAICRS', 'DEICRS', 'Vmag'] as const
+
+/**
+ * @description The exact TSV header row a VizieR front must return for the
+ * query above: the five requested columns, in request order. A front whose
+ * header differs is treated as FAILED and the next one is tried (issue #39
+ * body-sniff), because a different header means a different contract, not
+ * the same catalog.
+ */
+export const VIZIER_HIP_COLUMNS = ['HIP', 'RAICRS', 'DEICRS', 'Vmag', 'B-V'] as const
+
+/**
+ * @description The minimum number of usable rows for a full pull to count
+ * as the real catalog. Anything smaller is a partial/truncated response
+ * and the front is treated as failed. Shared by the route's live-fetch
+ * check and its disk-cache read check.
+ */
+export const VIZIER_HIP_MIN_ROWS = 10000
 
 /**
  * @description NASA Exoplanet Archive TAP URL for the KOI cumulative
@@ -238,8 +302,31 @@ export function deriveTessTpfUrl(accessUrl: string): string | null {
   return `https://mast.stsci.edu/api/v0.1/Download/file?uri=${encodeURIComponent(tpUri)}`
 }
 
-/** @description Base of the CDS SIMBAD synchronous TAP query service. */
-export const SIMBAD_TAP_SYNC_URL = 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync'
+/** @description Which SIMBAD front served an identity response. Labeled, never silent. */
+export type SimbadHostId = 'cds' | 'cfa'
+
+/** @description One SIMBAD front: its served-by id, a log label, and its TAP sync URL. */
+export interface SimbadHost {
+  id: SimbadHostId
+  label: string
+  syncUrl: string
+}
+
+/**
+ * @description SIMBAD TAP fronts in the order /api/identity (and the
+ * SIMBAD health check) try them: the CDS primary, then the CfA mirror.
+ * Issue #39: CDS SIMBAD has served an HTML "Page unavailable" 404 since the
+ * 2026-11-09 CDS incident; the CfA mirror answers the app's EXACT identity
+ * ADQL with the same JSON envelope (measured 2026-12-07: 15/15 Hipparcos
+ * stars resolved, ~0.17–0.56 s). Only the sync URL differs.
+ */
+export const SIMBAD_HOSTS: readonly SimbadHost[] = [
+  { id: 'cds', label: 'CDS', syncUrl: 'https://simbad.cds.unistra.fr/simbad/sim-tap/sync' },
+  { id: 'cfa', label: 'CfA', syncUrl: 'https://simbad.cfa.harvard.edu/simbad/sim-tap/sync' },
+]
+
+/** @description Base of the CDS SIMBAD synchronous TAP query service (the primary front). */
+export const SIMBAD_TAP_SYNC_URL = SIMBAD_HOSTS[0].syncUrl
 
 /**
  * @description Builds the SIMBAD TAP query URL that resolves one
@@ -263,9 +350,11 @@ export const SIMBAD_TAP_SYNC_URL = 'https://simbad.cds.unistra.fr/simbad/sim-tap
  * BATCH resolution must throttle to ≲2 concurrent with delays.
  * @param identifier Any SIMBAD-known identifier (e.g. `KIC8462852`,
  * `TIC 25155310`, `HIP 11767`). Single quotes are ADQL-escaped.
- * @returns Fully-formed GET URL against `SIMBAD_TAP_SYNC_URL`.
+ * @param syncUrl TAP sync URL of the front to query; defaults to the CDS
+ * primary. The query is identical on every front in `SIMBAD_HOSTS`.
+ * @returns Fully-formed GET URL against `syncUrl`.
  */
-export function simbadIdsQueryUrl(identifier: string): string {
+export function simbadIdsQueryUrl(identifier: string, syncUrl: string = SIMBAD_TAP_SYNC_URL): string {
   const escaped = identifier.replace(/'/g, "''")
   const adql =
     'SELECT b.main_id, b.otype, b.ra, b.dec, ids.ids ' +
@@ -279,7 +368,7 @@ export function simbadIdsQueryUrl(identifier: string): string {
     FORMAT: 'json',
     QUERY: adql,
   })
-  return `${SIMBAD_TAP_SYNC_URL}?${params.toString()}`
+  return `${syncUrl}?${params.toString()}`
 }
 
 /**

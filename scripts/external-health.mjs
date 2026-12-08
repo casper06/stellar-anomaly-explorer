@@ -8,10 +8,13 @@
  *
  * Run with `npm run test:external-health`. This hits the live network and
  * is intentionally NOT part of `npm test` (which must stay offline and
- * fast). Exit code 0 = all nine healthy; 1 = one or more failed.
+ * fast). Exit code 0 = every contract served (PASS, or PASS WITH WARNING
+ * when only a mirror serves it); 1 = one or more failed.
  *
  * The nine checks:
- *   1. VizieR (Hipparcos catalog)              — /api/stars
+ *   1. VizieR (Hipparcos catalog)              — /api/stars. Probes the
+ *      CDS primary and the CfA / IDIA mirrors in production order
+ *      (`VIZIER_HOSTS`, issue #39), one status line per front.
  *   2. NASA Exoplanet Archive KOI (Kepler)     — /api/koi
  *   3. NASA Exoplanet Archive TOI (TESS)       — /api/toi
  *   4. MAST VO-TAP obscore (segment discovery) — /api/lightcurve, /api/centroid
@@ -25,7 +28,8 @@
  *      the JSON envelope (vs the VOTable XML error envelope SIMBAD
  *      returns for query errors even with FORMAT=json), the
  *      `main_id`/`ids` column names, and that Tabby's Star still
- *      resolves with its KIC and a TIC cross-identifier.
+ *      resolves with its KIC and a TIC cross-identifier. Probes the CDS
+ *      primary and the CfA mirror (`SIMBAD_HOSTS`, issue #39).
  *   8. Gaia DR3 TAP gaia_source                — /api/gaia. Resolves
  *      Tabby's source_id through the exact `gaiaSourceQueryUrl` builder
  *      and asserts a real `<TABLEDATA>` row with the columns the parser
@@ -46,8 +50,11 @@
  * column rename go undetected; this checks the contract.
  */
 import {
-  VIZIER_HIP_PROBE_URL,
-  VIZIER_REQUIRED_COLUMNS,
+  VIZIER_HOSTS,
+  VIZIER_HIP_COLUMNS,
+  VIZIER_HIP_PROBE_MAX_ROWS,
+  vizierHipUrl,
+  SIMBAD_HOSTS,
   KOI_TAP_PROBE_URL,
   TOI_TAP_PROBE_URL,
   mastTapQueryUrl,
@@ -82,18 +89,88 @@ const MAST_CONE_PROBE_DEC = 44.4567
 /**
  * @description Runs one named check, catching any throw so a single
  * failure doesn't abort the remaining checks. Times the call.
+ *
+ * A check body may return either a plain detail string, or an object
+ * `{ detail, warn?, lines? }`: `warn: true` = the contract IS served, but
+ * only by a mirror (PASS WITH WARNING — does not fail the run); `lines` =
+ * per-front status lines printed under the check (issue #39). A thrown
+ * error may carry the same `lines` property so a FAIL still shows every
+ * front's status.
  * @param name Human-readable check name.
- * @param fn Async check body; should throw on failure, optionally return a
- * short detail string on success.
- * @returns Result record with pass/fail, elapsed ms, and a detail/error line.
+ * @param fn Async check body; should throw on failure.
+ * @returns Result record with pass/fail/warn, elapsed ms, a detail line,
+ * and optional per-front lines.
  */
 async function runCheck(name, fn) {
   const started = Date.now()
   try {
-    const detail = await fn()
-    return { name, ok: true, ms: Date.now() - started, detail: detail ?? '' }
+    const out = await fn()
+    const result = typeof out === 'object' && out !== null ? out : { detail: out ?? '' }
+    return { name, ok: true, warn: !!result.warn, ms: Date.now() - started, detail: result.detail ?? '', lines: result.lines ?? [] }
   } catch (e) {
-    return { name, ok: false, ms: Date.now() - started, detail: e instanceof Error ? e.message : String(e) }
+    return {
+      name,
+      ok: false,
+      warn: false,
+      ms: Date.now() - started,
+      detail: e instanceof Error ? e.message : String(e),
+      lines: Array.isArray(e?.lines) ? e.lines : [],
+    }
+  }
+}
+
+/**
+ * @description Classifies a non-data body (issue #39). The CDS outage page
+ * is an HTML "Page unavailable — CDS" document served with HTTP 404; it is
+ * an AVAILABILITY problem at that front (service degraded), not a contract
+ * change, so it is named as such instead of a bare "HTTP 404".
+ * @param status HTTP status.
+ * @param body Response body text.
+ * @returns A short reason string, or null when the body is not HTML.
+ */
+function describeHtmlOutage(status, body) {
+  if (!/^\s*<(!doctype\s+html|html)\b/i.test(body) && !/<html[\s>]/i.test(body.slice(0, 2048))) return null
+  const title = body.match(/<title>\s*([^<]*?)\s*<\/title>/i)?.[1] ?? 'untitled HTML page'
+  return `service degraded: HTML outage page "${title}" (HTTP ${status})`
+}
+
+/**
+ * @description Probes every front of a mirrored contract in production
+ * order and folds the per-front outcomes into one check result:
+ * primary OK → PASS; primary down but a mirror OK → PASS WITH WARNING;
+ * no front OK → FAIL (thrown, carrying the per-front lines). Every front is
+ * probed (not just until the first success) so the report always shows
+ * primary AND mirror status on separate lines.
+ * @param hosts Fronts in production order; the first is the primary.
+ * @param probe Async `(host) => detail string`, throwing on failure.
+ * @returns `{ detail, warn, lines }` for `runCheck`.
+ */
+async function probeFronts(hosts, probe) {
+  const outcomes = []
+  for (const [i, host] of hosts.entries()) {
+    const started = Date.now()
+    const role = i === 0 ? 'primary' : 'mirror'
+    try {
+      const detail = await probe(host)
+      outcomes.push({ host, role, ok: true, ms: Date.now() - started, detail })
+    } catch (e) {
+      outcomes.push({ host, role, ok: false, ms: Date.now() - started, detail: e instanceof Error ? e.message : String(e) })
+    }
+  }
+  const lines = outcomes.map(
+    o => `${`${o.host.label} (${o.role})`.padEnd(16)} ${o.ok ? 'OK  ' : 'DOWN'} ${String(o.ms).padStart(6)}ms  ${o.detail}`,
+  )
+  const firstOk = outcomes.find(o => o.ok)
+  if (!firstOk) {
+    const err = new Error(`no front serves the contract (${outcomes.map(o => o.host.label).join(', ')} all down)`)
+    err.lines = lines
+    throw err
+  }
+  if (firstOk.role === 'primary') return { detail: `${firstOk.host.label}: ${firstOk.detail}`, lines }
+  return {
+    warn: true,
+    detail: `primary DOWN — served by mirror ${firstOk.host.label}: ${firstOk.detail}`,
+    lines,
   }
 }
 
@@ -105,30 +182,57 @@ async function get(url) {
 }
 
 /**
- * @description Check 1 — VizieR Hipparcos. Fetches a 5-row probe against
- * the same endpoint /api/stars uses, parses the TSV header, and asserts
- * every required column name is present. Catches the class of failure
- * (endpoint move → 404; column rename → missing column) that silently
- * pushed the app onto the synthetic fallback in 2026-07.
+ * @description Probes ONE VizieR front with the 5-row Hipparcos query,
+ * applying the same per-front contract /api/stars enforces: HTTP OK, not an
+ * HTML page, `text/tab-separated-values`, a header row EXACTLY equal to
+ * `VIZIER_HIP_COLUMNS`, and at least one data row.
+ * @param host One entry of `VIZIER_HOSTS`.
+ * @returns A short success detail; throws with the failure reason.
  */
-async function checkVizier() {
-  const res = await get(VIZIER_HIP_PROBE_URL)
+async function probeVizierHost(host) {
+  const res = await fetch(vizierHipUrl(host.origin, VIZIER_HIP_PROBE_MAX_ROWS), {
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  })
   const tsv = await res.text()
+  const outage = describeHtmlOutage(res.status, tsv)
+  if (outage) throw new Error(outage)
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
   // VizieR signals a server-side outage (backend DB down, etc.) with
   // `#INFO Error=...` / `#INFO QUERY_STATUS=ERROR` comment lines and an
   // error VOTable envelope. Distinguish that (upstream availability) from
-  // a real contract change (missing column) so the report is actionable.
+  // a real contract change (header mismatch) so the report is actionable.
   if (/QUERY_STATUS=ERROR/.test(tsv) || /#INFO\s+Error=/.test(tsv)) {
     const errLine = tsv.split(/\r?\n/).find(l => /#INFO\s+Error=/.test(l)) ?? ''
     throw new Error(`VizieR upstream error (service degraded): ${errLine.replace(/^#INFO\s+Error=/, '').trim()}`)
   }
+  const contentType = res.headers.get('content-type') ?? ''
+  if (!/tab-separated-values/i.test(contentType)) {
+    throw new Error(`content-type '${contentType || '<none>'}', not text/tab-separated-values`)
+  }
   const lines = tsv.split(/\r?\n/).filter(l => l && !l.startsWith('#') && !l.startsWith('Content-') && !l.startsWith('DocumentRef'))
   const header = lines[0]?.split('\t').map(c => c.trim()) ?? []
-  const missing = VIZIER_REQUIRED_COLUMNS.filter(c => !header.includes(c))
-  if (missing.length > 0) {
-    throw new Error(`missing required column(s) [${missing.join(', ')}]; header was [${header.join(', ')}]`)
+  if (header.join('|') !== VIZIER_HIP_COLUMNS.join('|')) {
+    throw new Error(`header [${header.join(', ')}] ≠ expected [${VIZIER_HIP_COLUMNS.join(', ')}] (contract change?)`)
   }
-  return `columns OK: ${VIZIER_REQUIRED_COLUMNS.join(', ')}`
+  const dataRows = lines.filter(l => /^\s*\d+\t/.test(l)).length
+  if (dataRows === 0) throw new Error('header OK but 0 data rows')
+  return `columns OK (${VIZIER_HIP_COLUMNS.join(', ')}), ${dataRows} probe rows`
+}
+
+/**
+ * @description Check 1 — VizieR Hipparcos. Probes every front in
+ * `VIZIER_HOSTS` (the production order: CDS, CfA, IDIA) with a 5-row query
+ * built by the same `vizierHipUrl` /api/stars uses, and reports each
+ * front's status on its own line. Fails only when NO front serves the
+ * contract; passes with a warning when only a mirror does (issue #39).
+ * Catches the class of failure (endpoint move → 404; column rename →
+ * header mismatch) that silently pushed the app onto the synthetic
+ * fallback in 2026-07, and recognizes the CDS HTML outage page as
+ * "service degraded" rather than a bare 404.
+ * @returns `{ detail, warn, lines }` for `runCheck`.
+ */
+async function checkVizier() {
+  return probeFronts(VIZIER_HOSTS, probeVizierHost)
 }
 
 /**
@@ -259,10 +363,33 @@ async function checkTessTpfDerivation() {
  * rename), `main_id` + `ids` columns present BY NAME, ≥1 data row, and
  * the `ids` string still carrying `KIC 8462852` plus a `TIC ` entry
  * (cross-mission identifiers are the whole point of the feature).
+ *
+ * Probes every front in `SIMBAD_HOSTS` (production order: CDS, then the
+ * CfA mirror) and reports each on its own line. Fails only when NO front
+ * serves the contract; passes with a warning when only the mirror does
+ * (issue #39).
+ * @returns `{ detail, warn, lines }` for `runCheck`.
  */
 async function checkSimbad() {
-  const res = await get(simbadIdsQueryUrl(SIMBAD_HEALTH_PROBE_IDENTIFIER))
+  return probeFronts(SIMBAD_HOSTS, probeSimbadHost)
+}
+
+/**
+ * @description Probes ONE SIMBAD TAP front with the production identity
+ * query for Tabby's Star (`simbadIdsQueryUrl` with that front's sync URL)
+ * and asserts the measured contract (see `checkSimbad`). An HTML body at
+ * any status is reported as "service degraded" (the CDS outage page).
+ * @param host One entry of `SIMBAD_HOSTS`.
+ * @returns A short success detail; throws with the failure reason.
+ */
+async function probeSimbadHost(host) {
+  const res = await fetch(simbadIdsQueryUrl(SIMBAD_HEALTH_PROBE_IDENTIFIER, host.syncUrl), {
+    signal: AbortSignal.timeout(TIMEOUT_MS),
+  })
   const text = await res.text()
+  const outage = describeHtmlOutage(res.status, text)
+  if (outage) throw new Error(outage)
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
   let json
   try {
     json = JSON.parse(text)
@@ -413,16 +540,25 @@ async function main() {
 
   const nameW = Math.max(...results.map(r => r.name.length))
   for (const r of results) {
-    const status = r.ok ? 'PASS' : 'FAIL'
+    const status = !r.ok ? 'FAIL' : r.warn ? 'WARN' : 'PASS'
     console.log(`  [${status}] ${r.name.padEnd(nameW)}  ${String(r.ms).padStart(6)}ms  ${r.detail}`)
+    // Per-front status lines for the mirrored contracts (issue #39).
+    for (const line of r.lines) console.log(`         ↳ ${line}`)
   }
   const failed = results.filter(r => !r.ok)
+  const warned = results.filter(r => r.ok && r.warn)
   console.log('')
   if (failed.length === 0) {
-    console.log(`All ${results.length} external contracts healthy.`)
+    console.log(
+      warned.length === 0
+        ? `All ${results.length} external contracts healthy.`
+        : `All ${results.length} external contracts served; ${warned.length} PASS WITH WARNING ` +
+            `(primary down, mirror serving): ${warned.map(w => w.name).join(', ')}`,
+    )
     process.exit(0)
   } else {
     console.log(`${failed.length}/${results.length} checks FAILED: ${failed.map(f => f.name).join(', ')}`)
+    if (warned.length > 0) console.log(`${warned.length} PASS WITH WARNING (mirror serving): ${warned.map(w => w.name).join(', ')}`)
     process.exit(1)
   }
 }
