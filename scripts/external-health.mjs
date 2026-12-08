@@ -59,6 +59,7 @@ import {
   TOI_TAP_PROBE_URL,
   mastTapQueryUrl,
   mastConeSearchUrl,
+  MAST_CONE_TIMEOUT_MS,
   resolveSegmentDownloadUrl,
   MAST_HEALTH_PROBE_TARGET,
   TESS_TPF_HEALTH_PROBE_TARGET,
@@ -72,15 +73,6 @@ import { parseGaiaSourceVotable, isGaiaErrorEnvelope } from '../src/lib/gaiaSour
 
 /** @description Per-check network timeout. Some of these services are slow cold. */
 const TIMEOUT_MS = 60000
-
-/**
- * @description Timeout for the cone-search check only. Geometry queries
- * against `ivoa.obscore` are far slower than lookups by `target_name`
- * (measured 2026-09-02: ~45 s for a bare `TOP 1` geometry query vs ~0.8 s
- * without geometry), so the shared budget would report a healthy-but-slow
- * service as a failure.
- */
-const CONE_TIMEOUT_MS = 180000
 
 /** @description Probe position for the cone search: Tabby's Star (covered by Kepler). */
 const MAST_CONE_PROBE_RA = 301.5642
@@ -480,15 +472,29 @@ async function checkGaia() {
  * which IS covered, so a zero-row result is still reported as a warning
  * in the detail string without failing.
  *
- * Uses its own longer timeout: cone searches are genuinely slow
- * server-side (a bare `TOP 1` geometry query measured ~45 s against
- * ~0.8 s for a non-geometry query), so the shared 60 s budget is too
- * tight to distinguish "slow" from "broken".
+ * Uses `MAST_CONE_TIMEOUT_MS`, the SAME timeout /api/lightcurve applies
+ * (issue #37). It used to allow 180 s here while production aborted at
+ * 30 s, so a cone search answering in 59 s passed this check and failed
+ * every user. A probe slower than production's budget now FAILS, naming
+ * the timeout, because that is what users experience.
  */
 async function checkMastConeSearch() {
   const url = mastConeSearchUrl(MAST_CONE_PROBE_RA, MAST_CONE_PROBE_DEC)
-  const res = await fetch(url, { signal: AbortSignal.timeout(CONE_TIMEOUT_MS) })
-  const body = await res.text()
+  let res
+  let body
+  try {
+    // The body read is inside the try too: the abort can land mid-body.
+    res = await fetch(url, { signal: AbortSignal.timeout(MAST_CONE_TIMEOUT_MS) })
+    body = await res.text()
+  } catch (e) {
+    if (e instanceof Error && e.name === 'TimeoutError') {
+      throw new Error(
+        `no answer within the production timeout (${MAST_CONE_TIMEOUT_MS / 1000} s, MAST_CONE_TIMEOUT_MS) — ` +
+          `/api/lightcurve would report 'timeout' for a cone-resolved star (issue #37)`,
+      )
+    }
+    throw e
+  }
   if (!res.ok) {
     // MAST reports ADQL translation failures as an XML VOTable envelope
     // even though we asked for FORMAT=json — surface its own words.

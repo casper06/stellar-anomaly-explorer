@@ -46,15 +46,36 @@ export type LightcurveSource = 'real' | 'unavailable' | 'synthetic'
  *   Distinct from `'no-coverage'` because saying "not observed" here would
  *   assert more than the archive told us (same precision rule the project
  *   applies to Gaia's NOT_AVAILABLE ≠ a constant).
+ * - `'timeout'`: a MAST query (the per-target listing or the position
+ *   cone search) was ABORTED because MAST did not answer within our time
+ *   budget (issue #37). Coverage is UNKNOWN; MAST was merely slow, so a
+ *   retry may work. Split out from `'fetch-error'` so the panel can say
+ *   that instead of implying the archive is broken.
  * - `'fetch-error'`: anything else (non-429 HTTP errors, parse failures,
- *   segment downloads failing, timeouts). We could not establish coverage
- *   either way, so the UI must not claim the star was unobserved.
+ *   segment downloads failing). We could not establish coverage either
+ *   way, so the UI must not claim the star was unobserved.
  */
 export type LightcurveFailureReason =
   | 'rate-limited'
   | 'no-coverage'
   | 'no-product'
+  | 'timeout'
   | 'fetch-error'
+
+/**
+ * @description How `/api/lightcurve` found the MAST target behind a star
+ * id (issue #37), so the resolution path is labeled, never silent:
+ * - `'mission-id'`: the id itself is a KIC/TIC (or bare kepid) catalog id.
+ * - `'identity'`: the star's SIMBAD identity listed a KIC and/or TIC, and
+ *   the per-target MAST queries on those ids decided the outcome.
+ * - `'cone'`: a MAST position cone search — the last resort, used only
+ *   when identity was a confirmed miss, unreachable on every SIMBAD
+ *   front, or listed no KIC/TIC (and always for EPIC ids, whose K2 path
+ *   is out of scope, #35).
+ * `null` on a response means no resolution was attempted (a non-catalog
+ * id with no position, so MAST was never queried).
+ */
+export type LightcurveResolvedVia = 'mission-id' | 'identity' | 'cone'
 
 /**
  * @description Where the light curve data came from. Surfaced per-dip in
@@ -104,14 +125,22 @@ export interface LightcurveResult {
    * {@link LightcurveFailureReason} for the full contract. In short:
    * `'no-coverage'` is an empty listing (the only confirmed non-
    * observation), `'no-product'` is observations without a plottable
-   * light curve, `'rate-limited'` is throttling, and `'fetch-error'`
-   * covers every indeterminate transport/parse failure. The panel
+   * light curve, `'rate-limited'` is throttling, `'timeout'` is a MAST
+   * query aborted for answering too slowly, and `'fetch-error'`
+   * covers every other indeterminate transport/parse failure. The panel
    * branches its copy on this so it never asserts "not observed" off a
    * transient failure. Undefined for real/synthetic data.
    */
   reason?: LightcurveFailureReason
   /** @description Human-readable amplification of `reason` (logs/diagnostics, not user copy). */
   error?: string
+  /**
+   * @description How the route resolved the MAST target (issue #37); see
+   * {@link LightcurveResolvedVia}. Set by the route on every response
+   * (`null` when no resolution was attempted); undefined on the client's
+   * own unreachable-route fallback.
+   */
+  resolvedVia?: LightcurveResolvedVia | null
 }
 
 /**
@@ -132,8 +161,9 @@ export interface FetchLightcurveOptions {
  * route. The route tries real Kepler or TESS PDC data via MAST first
  * (mission picked from the id prefix — KIC → Kepler, TIC → TESS). For
  * ids that don't carry a mission cross-reference (HIP*, SYN*, etc.) we
- * pass through `ra`/`dec` so the route can cone-search MAST for any
- * observation at that position.
+ * pass through `ra`/`dec`; the route resolves the star through its SIMBAD
+ * KIC/TIC cross-ids first and cone-searches MAST at that position only
+ * as a last resort (issue #37).
  *
  * If MAST has no data:
  *   - `onDemand=false` (catalog click): synthetic in dev, unavailable

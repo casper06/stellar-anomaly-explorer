@@ -14,8 +14,11 @@
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import * as path from 'node:path'
 import {
   MAST_TAP_BASE,
+  MAST_CONE_TIMEOUT_MS,
   SIMBAD_TAP_SYNC_URL,
   SIMBAD_HOSTS,
   VIZIER_HOSTS,
@@ -337,5 +340,21 @@ describe('SIMBAD mirror hosts', () => {
       assert.ok(url.startsWith(`${host.syncUrl}?`))
       assert.equal(new URL(url).search, new URL(primary).search, `${host.label} gets the identical ADQL`)
     }
+  })
+})
+
+describe('MAST cone-search timeout (issue #37)', () => {
+  it('keeps the production value of 30 s (not raised: the densest regions never answer within 240 s)', () => {
+    assert.equal(MAST_CONE_TIMEOUT_MS, 30000)
+  })
+
+  it('is the ONE timeout both the lightcurve route and health check 9 use', () => {
+    const root = path.join(import.meta.dirname, '..', '..', '..')
+    const route = readFileSync(path.join(root, 'src', 'app', 'api', 'lightcurve', '[id]', 'route.ts'), 'utf8')
+    const health = readFileSync(path.join(root, 'scripts', 'external-health.mjs'), 'utf8')
+    for (const [name, src] of [['route', route], ['health check', health]] as const) {
+      assert.match(src, /AbortSignal\.timeout\(MAST_CONE_TIMEOUT_MS\)/, `${name} aborts the cone search at the shared constant`)
+    }
+    assert.doesNotMatch(health, /CONE_TIMEOUT_MS\s*=/, 'the health check no longer defines its own cone timeout')
   })
 })

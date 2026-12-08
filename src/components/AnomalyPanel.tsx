@@ -1471,7 +1471,8 @@ function LoadingProgress() {
 /**
  * @description Returns true when a star id is NOT a KIC/TIC/EPIC catalog
  * id — i.e. the user clicked a Hipparcos background star or a synthetic
- * filler and we need to cone-search MAST. Used by the panel to pick
+ * filler and the route must resolve it by identity or position (issue #37:
+ * SIMBAD KIC/TIC first, MAST cone search last). Used by the panel to pick
  * between the pipeline narration (`LoadingProgress`) and the lighter
  * spinner (`SearchingMAST`).
  *
@@ -1499,8 +1500,10 @@ function isOnDemandId(id: string): boolean {
  *   have nothing to show; asserting non-observation here would overstate
  *   the listing (the precision rule the project already applies to Gaia's
  *   NOT_AVAILABLE ≠ a constant).
- * - `'rate-limited'` / `'fetch-error'` — our failure to get an answer;
- *   they say so without implying anything about the sky.
+ * - `'rate-limited'` / `'timeout'` / `'fetch-error'` — our failure to get
+ *   an answer; they say so without implying anything about the sky.
+ *   `'timeout'` (issue #37) says MAST was too slow and a retry may work —
+ *   there is no automatic retry (#23).
  *
  * When `reason` is missing (an older cached response, or a client-side
  * fallback that couldn't classify) the copy stays deliberately
@@ -1540,6 +1543,16 @@ function UnavailableNotice({ reason }: { reason?: LightcurveFailureReason }) {
         could not be retrieved. This says nothing about whether the star
         was observed. Try again in a moment.
       </>
+    ) : reason === 'timeout' ? (
+      <>
+        <strong style={{ color: 'rgba(255,255,255,0.85)', letterSpacing: 1 }}>
+          ARCHIVE TOO SLOW
+        </strong>
+        {' — '}
+        NASA/MAST responded too slowly, so the request was abandoned before
+        the light curve arrived. This says nothing about whether the star
+        was observed. Trying again may work.
+      </>
     ) : (
       <>
         <strong style={{ color: 'rgba(255,255,255,0.85)', letterSpacing: 1 }}>
@@ -1570,8 +1583,9 @@ function UnavailableNotice({ reason }: { reason?: LightcurveFailureReason }) {
 
 /**
  * @description Lighter loading indicator used for on-demand clicks
- * (Hipparcos background stars, etc). The MAST cone search is
- * typically 1–3s, so the multi-step pipeline narration is
+ * (Hipparcos background stars, etc). The route first resolves the
+ * star (SIMBAD identity, then a MAST cone search only as a last
+ * resort — issue #37), so the multi-step pipeline narration is
  * misleading — this variant just spins with a single line of copy
  * that matches what's actually happening.
  * @returns A bordered card with animated bar.
