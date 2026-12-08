@@ -1,5 +1,5 @@
 /**
- * @description External-dependency health check. Probes the NINE
+ * @description External-dependency health check. Probes the TEN
  * external contracts the app relies on, using the EXACT endpoint
  * constants and URL builders the production API routes use (imported
  * from `src/lib/externalEndpoints.ts`), so a contract change at any
@@ -11,7 +11,7 @@
  * fast). Exit code 0 = every contract served (PASS, or PASS WITH WARNING
  * when only a mirror serves it); 1 = one or more failed.
  *
- * The nine checks:
+ * The ten checks:
  *   1. VizieR (Hipparcos catalog)              — /api/stars. Probes the
  *      CDS primary and the CfA / IDIA mirrors in production order
  *      (`VIZIER_HOSTS`, issue #39), one status line per front.
@@ -42,6 +42,14 @@
  *      it with HTTP 400 (a multi-value `IN (…)` before the geometry
  *      term) while every on-demand click silently reported
  *      "unavailable". Asserts the query translates and executes.
+ *  10. K2 mission light curves                — /api/lightcurve (EPIC
+ *      ids, issue #35). Lists K2-22's K2 collection rows through the
+ *      exact `mastTapQueryUrl('K2', …)` builder, keeps the mission PDC
+ *      long-cadence file through the route's own `isPdcLightcurveUrl`
+ *      filter, resolves it through `resolveSegmentDownloadUrl` (which
+ *      must route a `mast:K2/` URI to the MAST Download API) and
+ *      downloads it, asserting valid FITS with the TIME / PDCSAP_FLUX /
+ *      SAP_QUALITY columns the K2 path reads.
  *
  * Each check verifies not just "reachable" but "still shaped how we
  * parse it" — the Hipparcos required columns, the `tid` TOI column, an
@@ -68,7 +76,10 @@ import {
   SIMBAD_HEALTH_PROBE_IDENTIFIER,
   gaiaSourceQueryUrl,
   GAIA_HEALTH_PROBE_SOURCE_ID,
+  K2_HEALTH_PROBE_TARGET,
 } from '../src/lib/externalEndpoints.ts'
+import { isPdcLightcurveUrl } from '../src/lib/mastTargets.ts'
+import { readMastLightcurveColumns } from '../src/lib/fitsReader.ts'
 import { parseGaiaSourceVotable, isGaiaErrorEnvelope } from '../src/lib/gaiaSource.ts'
 
 /** @description Per-check network timeout. Some of these services are slow cold. */
@@ -521,12 +532,50 @@ async function checkMastConeSearch() {
 }
 
 /**
- * @description Runs all nine checks in order (checks 4→5 are dependent,
+ * @description Check 10 — K2 mission light curves (issue #35). Lists the
+ * K2 collection for K2-22 (`K2_HEALTH_PROBE_TARGET`) with the production
+ * builder, keeps the mission PDC long-cadence product with the route's own
+ * filter (so a renamed product, or HLSPs leaking through, fails here), and
+ * downloads it through `resolveSegmentDownloadUrl`, which must send the
+ * `mast:K2/` URI to the MAST Download API. The file must be FITS and carry
+ * TIME, PDCSAP_FLUX and SAP_QUALITY (the K2 quality mask reads the last).
+ * @returns Detail string on success.
+ */
+async function checkK2() {
+  const res = await get(mastTapQueryUrl('K2', K2_HEALTH_PROBE_TARGET))
+  const json = await res.json()
+  const cols = (json.info ?? json.metadata ?? []).map(c => c.name)
+  const iurl = cols.indexOf('access_url')
+  if (iurl < 0) throw new Error(`response missing 'access_url' column; columns: [${cols.join(', ')}]`)
+  const rows = json.data ?? []
+  const pdc = rows.map(r => String(r[iurl] ?? '')).filter(u => isPdcLightcurveUrl(u, 'K2'))
+  if (pdc.length === 0) {
+    throw new Error(`no K2 mission PDC (ktwo…_llc.fits) row for ${K2_HEALTH_PROBE_TARGET} among ${rows.length} K2 rows`)
+  }
+  const dl = resolveSegmentDownloadUrl(pdc[0])
+  if (!dl.startsWith('https://mast.stsci.edu/api/v0.1/Download/file?uri=')) {
+    throw new Error(`mast:K2 URI not routed through the MAST Download API: ${dl}`)
+  }
+  const fileRes = await get(dl)
+  const buf = Buffer.from(await fileRes.arrayBuffer())
+  const magic = buf.subarray(0, 9).toString('ascii')
+  if (magic !== 'SIMPLE  =') throw new Error(`payload is not FITS (first 9 bytes: ${JSON.stringify(magic)})`)
+  const flux = readMastLightcurveColumns(buf, ['TIME', 'PDCSAP_FLUX'])
+  const quality = readMastLightcurveColumns(buf, ['TIME', 'SAP_QUALITY'])
+  if (flux.col1.length === 0 || quality.col2.length !== flux.col1.length) {
+    throw new Error(`unexpected column lengths (TIME ${flux.col1.length}, SAP_QUALITY ${quality.col2.length})`)
+  }
+  const fname = decodeURIComponent(dl).split('/').pop()
+  return `${pdc.length} K2 PDC campaign(s); ${fname} FITS OK (${(buf.length / 1024).toFixed(0)} KB, ${flux.col1.length} rows, SAP_QUALITY present)`
+}
+
+/**
+ * @description Runs all ten checks in order (checks 4→5 are dependent,
  * the rest independent), prints an aligned report, and exits non-zero if
  * any failed.
  */
 async function main() {
-  console.log('External dependency health check — probing 9 live contracts\n')
+  console.log('External dependency health check — probing 10 live contracts\n')
   const results = []
   // Independent checks first, in parallel.
   const [vizier, koi, toi, simbad, gaia] = await Promise.all([
@@ -543,6 +592,7 @@ async function main() {
   results.push(await runCheck('MAST FITS download', checkMastDownload))
   results.push(await runCheck('TESS TPF URL derivation', checkTessTpfDerivation))
   results.push(await runCheck('MAST cone search (ADQL)', checkMastConeSearch))
+  results.push(await runCheck('K2 light curve (EPIC)', checkK2))
 
   const nameW = Math.max(...results.map(r => r.name.length))
   for (const r of results) {

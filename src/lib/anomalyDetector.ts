@@ -38,8 +38,8 @@ export type LightcurveSource = 'real' | 'unavailable' | 'synthetic'
  *   data may exist. Retryable.
  * - `'no-coverage'`: MAST was successfully consulted and reported NOTHING
  *   at all for this target/position — an empty listing. The strongest
- *   confirmed absence, and the ONLY reason that licenses "neither mission
- *   pointed at it" copy.
+ *   confirmed absence, and the ONLY reason that licenses "not observed"
+ *   copy — which names only the missions in `checkedMissions`.
  * - `'no-product'`: MAST was successfully consulted and DID return
  *   observation rows, but none of them is a usable PDC light curve for
  *   this target. The star WAS observed; we just have nothing plottable.
@@ -65,17 +65,26 @@ export type LightcurveFailureReason =
 /**
  * @description How `/api/lightcurve` found the MAST target behind a star
  * id (issue #37), so the resolution path is labeled, never silent:
- * - `'mission-id'`: the id itself is a KIC/TIC (or bare kepid) catalog id.
+ * - `'mission-id'`: the id itself is a KIC/TIC/EPIC (or bare kepid)
+ *   catalog id, queried directly in its own mission (EPIC → K2 since
+ *   issue #35).
  * - `'identity'`: the star's SIMBAD identity listed a KIC and/or TIC, and
  *   the per-target MAST queries on those ids decided the outcome.
  * - `'cone'`: a MAST position cone search — the last resort, used only
  *   when identity was a confirmed miss, unreachable on every SIMBAD
- *   front, or listed no KIC/TIC (and always for EPIC ids, whose K2 path
- *   is out of scope, #35).
+ *   front, or listed no KIC/TIC.
  * `null` on a response means no resolution was attempted (a non-catalog
  * id with no position, so MAST was never queried).
  */
 export type LightcurveResolvedVia = 'mission-id' | 'identity' | 'cone'
+
+/**
+ * @description The MAST mission archives `/api/lightcurve` serves PDC
+ * light curves from. `'K2'` (issue #35) is the Kepler spacecraft's
+ * two-wheel mission: EPIC ids, ~80-day campaigns, time axis in BKJD like
+ * Kepler. The single union every mission-typed field derives from.
+ */
+export type LightcurveMission = 'Kepler' | 'K2' | 'TESS'
 
 /**
  * @description Where the light curve data came from. Surfaced per-dip in
@@ -97,19 +106,21 @@ export interface LightcurveProvenance {
  * badge so the user knows what they're looking at; `provenance` carries
  * the human-readable archive/mission/pipeline labels.
  *
- * `mission` is the actual archive that served the data ('Kepler' | 'TESS'),
- * or null when the curve is synthetic / unavailable. `gapDays` is the
- * recommended threshold (in days) for breaking the canvas line at
- * observation-gap boundaries — Kepler has 1–4 day inter-quarter gaps so 5
- * is safe; TESS has more frequent ~1-day sector boundaries so 2 is
- * tighter and still safely above intra-sector cadence.
+ * `mission` is the actual archive that served the data
+ * ({@link LightcurveMission}), or null when the curve is synthetic /
+ * unavailable. `gapDays` is the recommended threshold (in days) for
+ * breaking the canvas line at observation-gap boundaries — Kepler has 1–4
+ * day inter-quarter gaps so 5 is safe; TESS has more frequent ~1-day
+ * sector boundaries so 2 is tighter and still safely above intra-sector
+ * cadence; K2 uses 2 as well (mid-campaign interruptions of 2.9 d were
+ * measured, see the route's `GAP_DAYS_K2`).
  */
 export interface LightcurveResult {
   times: number[]
   flux: number[]
   source: LightcurveSource
   provenance: LightcurveProvenance
-  mission?: 'Kepler' | 'TESS' | null
+  mission?: LightcurveMission | null
   gapDays?: number
   /**
    * @description True when MAST served fewer segments than its TAP listing
@@ -141,6 +152,15 @@ export interface LightcurveResult {
    * own unreachable-route fallback.
    */
   resolvedVia?: LightcurveResolvedVia | null
+  /**
+   * @description The mission archives the route actually queried for this
+   * star, on `unavailable` responses (issue #35): `['K2']` for an EPIC id,
+   * `['Kepler']` for a KIC, the KIC/TIC missions an identity lookup
+   * listed, `['Kepler', 'TESS']` once the cone search ran. The NOT
+   * OBSERVED copy names exactly these and nothing else. Undefined on real
+   * and synthetic responses and on the client's own fallback.
+   */
+  checkedMissions?: LightcurveMission[]
 }
 
 /**
@@ -158,9 +178,10 @@ export interface FetchLightcurveOptions {
 
 /**
  * @description Fetches a star's light curve from our `/api/lightcurve/[id]`
- * route. The route tries real Kepler or TESS PDC data via MAST first
- * (mission picked from the id prefix — KIC → Kepler, TIC → TESS). For
- * ids that don't carry a mission cross-reference (HIP*, SYN*, etc.) we
+ * route. The route tries real Kepler, K2 or TESS PDC data via MAST first
+ * (mission picked from the id prefix — KIC → Kepler, EPIC → K2, TIC →
+ * TESS). For ids that don't carry a mission cross-reference (HIP*, SYN*,
+ * etc.) we
  * pass through `ra`/`dec`; the route resolves the star through its SIMBAD
  * KIC/TIC cross-ids first and cone-searches MAST at that position only
  * as a last resort (issue #37).
@@ -240,6 +261,19 @@ export const UNAVAILABLE_PROVENANCE: LightcurveProvenance = {
 export const KEPLER_PROVENANCE: LightcurveProvenance = {
   sourceName: 'NASA/MAST',
   mission: 'Kepler',
+  dataType: 'PDCSAP flux',
+}
+
+/**
+ * @description Provenance label used for real K2 mission PDC data from MAST
+ * (`ktwo…_llc.fits`, long cadence; issue #35). The mission tag is `K2`,
+ * not `Kepler`: same spacecraft, but K2 photometry carries pointing-drift
+ * systematics the Kepler prime mission did not, so a citation must say
+ * which it is.
+ */
+export const K2_PROVENANCE: LightcurveProvenance = {
+  sourceName: 'NASA/MAST',
+  mission: 'K2',
   dataType: 'PDCSAP flux',
 }
 

@@ -8,7 +8,8 @@ import { fetchCentroidVet, type CentroidVetPayload, type CentroidVetFailure } fr
 import { constellationAt, describeVisibilityStory } from '@/lib/constellations'
 import { selectDisplayNames, type SimbadIdentity } from '@/lib/simbadIds'
 import type { GaiaDescription } from '@/lib/gaiaSource'
-import type { LightcurveFailureReason } from '@/lib/anomalyDetector'
+import type { LightcurveFailureReason, LightcurveMission } from '@/lib/anomalyDetector'
+import { describeNotObserved, identifyMastTarget, segmentUnitFor } from '@/lib/mastTargets'
 import LightCurve from './LightCurve'
 
 /**
@@ -425,7 +426,7 @@ function DataSourceBadge({ source }: { source?: 'real' | 'unavailable' | 'synthe
  * the curve is complete.
  * @param partial Whether the served curve is incomplete.
  * @param segments `{ recovered, expected }` segment coverage, when known.
- * @param mission Serving mission (labels the segment unit — quarters vs sectors).
+ * @param mission Serving mission (labels the segment unit — quarters / campaigns / sectors).
  * @returns Inline amber badge, or null when not partial.
  */
 function PartialDataBadge({
@@ -435,10 +436,10 @@ function PartialDataBadge({
 }: {
   partial?: boolean
   segments?: { recovered: number; expected: number }
-  mission?: 'Kepler' | 'TESS' | null
+  mission?: LightcurveMission | null
 }) {
   if (!partial || !segments) return null
-  const unit = mission === 'TESS' ? 'SECTORS' : 'QUARTERS'
+  const unit = segmentUnitFor(mission).toUpperCase()
   return (
     <span
       title={`MAST served ${segments.recovered} of ${segments.expected} available ${unit.toLowerCase()}; the curve and any classification below may be incomplete.`}
@@ -551,7 +552,7 @@ function LightCurveFullscreen({
   timeUnit?: string
   partial?: boolean
   segments?: { recovered: number; expected: number }
-  mission?: 'Kepler' | 'TESS' | null
+  mission?: LightcurveMission | null
   onClose: () => void
 }) {
   useEffect(() => {
@@ -743,6 +744,7 @@ function LightCurveFullscreen({
             provenance={provenance}
             gapDays={gapDays}
             timeUnit={timeUnit}
+            mission={mission}
           />
         </div>
 
@@ -839,6 +841,43 @@ const SHAPE_COPY: Record<DipShape, string> = {
 }
 
 /**
+ * @description Amber caveat shown for every real K2 light curve (issue #35),
+ * styled exactly like the PARTIAL DATA notice: K2 flew on two reaction
+ * wheels, balanced against solar pressure by thruster firings about every
+ * 6 h, and the resulting pointing drift leaves systematics in the
+ * photometry that the mission PDC pipeline does not fully remove. Cadences
+ * flagged by the default quality mask are already dropped; the rest may
+ * still carry drift, so a dip here can be instrumental. States the
+ * campaign count so the segment unit is always visible, partial or not.
+ * Descriptive only — says what the data may contain, never what a dip is.
+ * @param segments `{ recovered, expected }` campaign coverage, when known.
+ * @returns The amber notice card.
+ */
+function K2SystematicsNotice({ segments }: { segments?: { recovered: number; expected: number } }) {
+  return (
+    <div
+      data-testid="k2-caveat"
+      style={{
+        marginBottom: 8,
+        padding: '5px 7px',
+        borderRadius: 4,
+        background: 'rgba(244,162,97,0.12)',
+        border: '1px solid rgba(244,162,97,0.5)',
+        fontSize: 9,
+        color: '#f4a261',
+        letterSpacing: 0.3,
+        lineHeight: 1.4,
+      }}
+    >
+      ⚠ K2 DATA
+      {segments ? ` — ${segments.recovered} of ${segments.expected} campaigns` : ''}. K2
+      photometry contains pointing-drift systematics (thruster firings
+      about every 6 h), so some dips may be instrumental.
+    </div>
+  )
+}
+
+/**
  * @description Floating top-left readout inside the fullscreen overlay
  * that surfaces the descriptive `CurveProfile` measurements. Every
  * field is a measurement the user can verify against the chart —
@@ -857,10 +896,10 @@ function ClassifierReadout({
   profile: CurveProfile
   partial?: boolean
   segments?: { recovered: number; expected: number }
-  mission?: 'Kepler' | 'TESS' | null
+  mission?: LightcurveMission | null
 }) {
   const copy = PATTERN_COPY[profile.pattern]
-  const unit = mission === 'TESS' ? 'sectors' : 'quarters'
+  const unit = segmentUnitFor(mission)
   // Positioning lives on the wrapper column in LightCurveFullscreen (the
   // readout stacks above the opt-in pixel-vetting panel); this card only
   // styles itself.
@@ -906,6 +945,9 @@ function ClassifierReadout({
           {` ${unit}`} are available.
         </div>
       )}
+      {/* K2 caveat (issue #35) — same amber treatment as the partial-data
+          notice: every dip below may be shaped by K2's pointing drift. */}
+      {mission === 'K2' && <K2SystematicsNotice segments={segments} />}
       <ReadoutRow label="Periodicity" value={`${Math.round(profile.periodicity * 100)}%`} />
       <ReadoutRow label="Depth consistency" value={`${Math.round(profile.depthConsistency * 100)}%`} />
       <ReadoutRow label="Dominant shape" value={SHAPE_COPY[profile.dipShape]} />
@@ -1382,7 +1424,7 @@ function PixelVettingPanel({
  */
 const LOADING_STEPS = [
   'Querying NASA/MAST catalog…',
-  'Found Kepler quarters for this target',
+  'Found {segments} for this target',
   'Downloading photometry files…',
   'Parsing FITS data…',
   'Running anomaly detection…',
@@ -1390,14 +1432,28 @@ const LOADING_STEPS = [
 const LOADING_STEP_MS = 900
 
 /**
+ * @description The segment phrase for the loading narration, from the
+ * mission the star's id dispatches to (KIC → "Kepler quarters", EPIC →
+ * "K2 campaigns", TIC → "TESS sectors"). Ids that don't name a mission
+ * fall back to the historical Kepler wording.
+ * @param starId Catalog id of the star being fetched.
+ * @returns e.g. "K2 campaigns".
+ */
+function loadingSegmentPhrase(starId: string): string {
+  const mission = identifyMastTarget(starId)?.mission ?? 'Kepler'
+  return `${mission} ${segmentUnitFor(mission)}`
+}
+
+/**
  * @description Cycling progress indicator shown while the lightcurve fetch is
  * in flight. The MAST cold-cache path can take 30–60s (parallel download of
  * ~17 Kepler quarters); without this the panel looks frozen. Cycles through
  * `LOADING_STEPS` so the user knows real work is happening. The bar uses a
  * CSS keyframes sweep so it stays cheap (no JS per frame).
+ * @param starId Catalog id of the star being fetched (names the segment unit).
  * @returns A bordered card with cycling copy + animated bar.
  */
-function LoadingProgress() {
+function LoadingProgress({ starId }: { starId: string }) {
   const [stepIdx, setStepIdx] = useState(0)
 
   useEffect(() => {
@@ -1427,7 +1483,7 @@ function LoadingProgress() {
           animation: 'lc-step-fade 0.4s ease',
         }}
       >
-        {LOADING_STEPS[stepIdx]}
+        {LOADING_STEPS[stepIdx].replace('{segments}', loadingSegmentPhrase(starId))}
       </div>
       <div style={{ fontSize: 9, color: 'rgba(255,255,255,0.5)', marginTop: 4, lineHeight: 1.5 }}>
         First load can take up to 60s. Subsequent loads are instant.
@@ -1494,7 +1550,9 @@ function isOnDemandId(id: string): boolean {
  *
  * Each branch says exactly as much as the archive actually told us:
  * - `'no-coverage'` — MAST returned an EMPTY listing. The only branch
- *   allowed to say neither mission pointed at the star.
+ *   allowed to say a mission did not observe the star, and it names only
+ *   the missions the route actually queried (`checkedMissions`, issue #35:
+ *   an EPIC request says K2, a KIC Kepler, the cone search Kepler/TESS).
  * - `'no-product'` — MAST returned observations but no plottable PDC
  *   light curve. The star WAS observed, so this copy claims only that we
  *   have nothing to show; asserting non-observation here would overstate
@@ -1510,9 +1568,16 @@ function isOnDemandId(id: string): boolean {
  * non-committal. Unknown values land in that same catch-all branch, which
  * is the safe direction: vaguer, never a stronger claim.
  * @param reason Failure reason from the lightcurve response, if present.
+ * @param checkedMissions Missions the route queried, if reported.
  * @returns A bordered notice card.
  */
-function UnavailableNotice({ reason }: { reason?: LightcurveFailureReason }) {
+function UnavailableNotice({
+  reason,
+  checkedMissions,
+}: {
+  reason?: LightcurveFailureReason
+  checkedMissions?: LightcurveMission[]
+}) {
   const body =
     reason === 'no-coverage' ? (
       <>
@@ -1520,8 +1585,7 @@ function UnavailableNotice({ reason }: { reason?: LightcurveFailureReason }) {
           NOT OBSERVED
         </strong>
         {' — '}
-        The MAST archive has no Kepler or TESS record for this star.
-        Neither mission pointed at it.
+        {describeNotObserved(checkedMissions)}
       </>
     ) : reason === 'no-product' ? (
       <>
@@ -1865,8 +1929,15 @@ export default function AnomalyPanel() {
             stars get a lighter "Searching MAST archive…" spinner
             (typical 1–3s cone-search) since the pipeline narration
             would misrepresent what's actually happening. */}
+        {/* K2 caveat (issue #35), shown like the PARTIAL notice whenever the
+            served curve is K2 photometry. */}
+        {!lightcurveLoading && lightcurve?.source === 'real' && lightcurve.mission === 'K2' && (
+          <div style={{ marginBottom: 12 }}>
+            <K2SystematicsNotice segments={lightcurve.segments} />
+          </div>
+        )}
         {lightcurveLoading ? (
-          isOnDemandId(selectedStar.id) ? <SearchingMAST /> : <LoadingProgress />
+          isOnDemandId(selectedStar.id) ? <SearchingMAST /> : <LoadingProgress starId={selectedStar.id} />
         ) : lightcurve?.source === 'unavailable' && selectedStar.hasAnomaly ? (
           <>
             <div style={{ fontSize: 9, color: 'rgba(255,255,255,0.3)', letterSpacing: 2, marginBottom: 8, display: 'flex', alignItems: 'center' }}>
@@ -1984,7 +2055,7 @@ export default function AnomalyPanel() {
             fullscreen chart, or it isn't and `<UnavailableNotice>` explains
             why, keyed off the route's reported `reason`. */}
         {lightcurveLoading ? null : lightcurve?.source === 'unavailable' ? (
-          <UnavailableNotice reason={lightcurve.reason} />
+          <UnavailableNotice reason={lightcurve.reason} checkedMissions={lightcurve.checkedMissions} />
         ) : (
           <ActionButton
             label="VIEW LIGHT CURVE"

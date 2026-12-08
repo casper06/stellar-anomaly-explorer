@@ -3,7 +3,7 @@ import { FLAGGED_KEY, VISITED_KEY, loadIdSet, saveIdSet } from './persistence'
 import type { CurveProfile, CurvePattern } from './curveClassifier'
 import type { SimbadIdentity } from './simbadIds'
 import type { GaiaDescription } from './gaiaSource'
-import type { LightcurveFailureReason } from './anomalyDetector'
+import type { LightcurveFailureReason, LightcurveMission } from './anomalyDetector'
 import type { CatalogStatus } from './starCatalog'
 
 /**
@@ -97,15 +97,17 @@ export interface LightcurveData {
   /**
    * @description Which mission archive actually served the data, or
    * null when the curve is synthetic / unavailable. Surfaced so the
-   * UI can label the time axis correctly (BKJD for Kepler, TJD for
-   * TESS) and pick mission-specific defaults like the gap threshold.
+   * UI can label the time axis correctly (BKJD for Kepler and K2, TJD
+   * for TESS), name the segment unit (quarters / campaigns / sectors) and
+   * pick mission-specific defaults like the gap threshold.
    */
-  mission?: 'Kepler' | 'TESS' | null
+  mission?: LightcurveMission | null
   /**
    * @description Time gap (in days) above which two consecutive
    * samples should be treated as different observation runs (the
    * canvas line breaks across the gap rather than drawing a
-   * diagonal stroke). Kepler quarters → 5; TESS sectors → 2. Falls
+   * diagonal stroke). Kepler quarters → 5; K2 campaigns and TESS
+   * sectors → 2. Falls
    * back to 5 when missing so existing behavior is preserved.
    */
   gapDays?: number
@@ -127,7 +129,8 @@ export interface LightcurveData {
    * @description Why there is no data, when `source` is `'unavailable'`.
    * The panel branches its explanatory copy on this instead of inferring
    * a coverage gap from the star id's shape. Only `'no-coverage'` (an
-   * empty archive listing) supports "not observed by Kepler or TESS";
+   * empty archive listing) supports "not observed" copy, naming only the
+   * missions in `checkedMissions`;
    * `'no-product'` means the star WAS observed but carries no plottable
    * light curve, and `'rate-limited'` / `'timeout'` / `'fetch-error'` are
    * transient failures that must not be described as non-observation at
@@ -135,6 +138,11 @@ export interface LightcurveData {
    * Undefined for real/synthetic data.
    */
   reason?: LightcurveFailureReason
+  /**
+   * @description Missions the route actually queried, on unavailable
+   * responses (issue #35) — the NOT OBSERVED copy names exactly these.
+   */
+  checkedMissions?: LightcurveMission[]
   /** @description Human-readable amplification of `reason` (diagnostics, not user copy). */
   error?: string
 }

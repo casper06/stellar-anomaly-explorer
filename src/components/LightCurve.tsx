@@ -1,6 +1,8 @@
 'use client'
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { Anomaly, type LightcurveProvenance } from '@/lib/store'
+import type { LightcurveMission } from '@/lib/anomalyDetector'
+import { describeObservationGap } from '@/lib/mastTargets'
 
 const LABEL_COLOR: Record<string, string> = {
   WOW: '#ff4d6d',
@@ -200,6 +202,11 @@ interface Props {
    * from BJD 2457000). Defaults to BKJD for backward compat.
    */
   timeUnit?: string
+  /**
+   * Mission that served the curve; picks the gap-hover wording
+   * (`describeObservationGap`). Defaults to the historical Kepler copy.
+   */
+  mission?: LightcurveMission | null
 }
 
 interface Tooltip {
@@ -216,9 +223,10 @@ interface Tooltip {
  * @param times Time axis (BKJD).
  * @param flux Normalized flux values, paired 1:1 with `times`.
  * @param dips Detected dips to shade and mark.
+ * @param mission Serving mission; selects the gap-hover wording (Kepler / K2 / TESS).
  * @returns Canvas + tooltip overlay + color legend.
  */
-export default function LightCurve({ times, flux, dips, width = 460, height = 200, interactive = false, fillContainer = false, provenance, gapDays = GAP_DAYS_DEFAULT, timeUnit = 'BKJD' }: Props) {
+export default function LightCurve({ times, flux, dips, width = 460, height = 200, interactive = false, fillContainer = false, provenance, gapDays = GAP_DAYS_DEFAULT, timeUnit = 'BKJD', mission = null }: Props) {
   // Local effective gap threshold — Kepler default unless caller
   // passes the TESS-friendly 2-day value. All gap checks in this file
   // use `GAP_DAYS` so renaming the prop / constant doesn't fan out
@@ -1576,9 +1584,9 @@ export default function LightCurve({ times, flux, dips, width = 460, height = 20
             lineHeight: 1.5,
           }}
         >
-          Kepler observation gap<br />
+          {describeObservationGap(mission, gapHover.days).title}<br />
           <span style={{ color: 'rgba(255,255,255,0.4)' }}>
-            telescope reorientation · {gapHover.days.toFixed(1)} days
+            {describeObservationGap(mission, gapHover.days).detail}
           </span>
         </div>
       )}

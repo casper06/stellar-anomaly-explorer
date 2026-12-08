@@ -16,12 +16,15 @@
  * 3. On data with no zero-flux rows the output is bit-identical to the
  *    pre-fix algorithm, which is why existing Kepler/TESS curves (and every
  *    frozen data-regression fixture) are unchanged.
+ * 4. The K2 quality mask (decision D4) is the documented Lightkurve /
+ *    Kepler "default" bitmask: its bits drop a cadence, other flags don't,
+ *    and nothing is masked unless flags are passed (Kepler/TESS).
  *
  * Run via `npm run test:unit`.
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { cleanPdcSegment, MIN_SEGMENT_ROWS } from '../pdcSegment.ts'
+import { cleanPdcSegment, K2_DEFAULT_QUALITY_BITMASK, MIN_SEGMENT_ROWS } from '../pdcSegment.ts'
 
 /**
  * @description Deterministic pseudo-random generator (mulberry32) so the
@@ -162,5 +165,75 @@ describe('cleanPdcSegment — unchanged on zero-free data (Kepler/TESS)', () => 
       assert.deepEqual(res.times, old.times, `seed ${seed}: same rows kept`)
       assert.deepEqual(res.flux, old.flux, `seed ${seed}: bit-identical normalized flux`)
     }
+  })
+})
+
+describe('cleanPdcSegment — K2 default quality mask', () => {
+  /** Kepler Archive Manual Table 2-3 bit values, as Lightkurve names them. */
+  const DEFAULT_BITS = {
+    AttitudeTweak: 1,
+    SafeMode: 2,
+    CoarsePoint: 4,
+    EarthPoint: 8,
+    Desat: 32,
+    ManualExclude: 256,
+    DetectorAnomaly: 16384,
+    NoData: 65536,
+    ThrusterFiring: 1048576,
+  }
+  const NON_DEFAULT_BITS = {
+    ZeroCrossing: 16,
+    Argabrightening: 64,
+    ApertureCosmic: 128,
+    SensitivityDropout: 1024,
+    ImpulsiveOutlier: 2048,
+    CollateralCosmic: 8192,
+    NoFinePoint: 32768,
+    RollingBandInAperture: 131072,
+    PossibleThrusterFiring: 524288,
+  }
+
+  it('is exactly the documented default bitmask (1130799)', () => {
+    const sum = Object.values(DEFAULT_BITS).reduce((a, b) => a + b, 0)
+    assert.equal(K2_DEFAULT_QUALITY_BITMASK, sum)
+    assert.equal(K2_DEFAULT_QUALITY_BITMASK, 1130799)
+  })
+
+  it('drops a cadence carrying any default-mask bit and keeps the other flags', () => {
+    const bits = [...Object.values(DEFAULT_BITS), ...Object.values(NON_DEFAULT_BITS)]
+    const n = 60 + bits.length
+    const times = Array.from({ length: n }, (_, i) => i * 0.0204)
+    // Flagged cadences sit at half flux: a fake 50% "dip" if any survived.
+    const flags = times.map((_, i) => (i < bits.length ? bits[i] : 0))
+    const flux = times.map((_, i) => (i < Object.keys(DEFAULT_BITS).length ? 500 : 1000))
+    const res = cleanPdcSegment(times, flux, { flags, mask: K2_DEFAULT_QUALITY_BITMASK })
+    assert.ok(res.ok)
+    assert.equal(res.dropped.quality, Object.keys(DEFAULT_BITS).length, 'one drop per default bit')
+    assert.equal(res.times.length, n - Object.keys(DEFAULT_BITS).length, 'non-default flags are kept')
+    assert.ok(Math.min(...res.flux) === 1, 'no flagged "dip" survives')
+  })
+
+  it('drops a cadence whose flags combine a default bit with others', () => {
+    const times = Array.from({ length: 60 }, (_, i) => i * 0.0204)
+    const flags = times.map((_, i) => (i === 5 ? 524288 | 1048576 : i === 6 ? 524288 | 128 : 0))
+    const res = cleanPdcSegment(times, times.map(() => 10), { flags, mask: K2_DEFAULT_QUALITY_BITMASK })
+    assert.ok(res.ok)
+    assert.equal(res.dropped.quality, 1, 'possible + confirmed thruster firing → dropped; possible + cosmic → kept')
+  })
+
+  it('masks nothing when no flags are passed (the Kepler/TESS call)', () => {
+    const times = Array.from({ length: 60 }, (_, i) => i * 0.0204)
+    const res = cleanPdcSegment(times, times.map(() => 10))
+    assert.ok(res.ok)
+    assert.equal(res.dropped.quality, 0)
+    assert.equal(res.times.length, 60)
+  })
+
+  it('counts the row minimum after masking, so a mostly-flagged segment is rejected', () => {
+    const times = Array.from({ length: 80 }, (_, i) => i * 0.0204)
+    const flags = times.map((_, i) => (i < 40 ? 2 : 0)) // 40 safe-mode cadences
+    const res = cleanPdcSegment(times, times.map(() => 10), { flags, mask: K2_DEFAULT_QUALITY_BITMASK })
+    assert.equal(res.ok, false)
+    assert.equal(res.dropped.quality, 40)
   })
 })

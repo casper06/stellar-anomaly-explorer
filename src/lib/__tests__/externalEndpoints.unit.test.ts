@@ -31,6 +31,7 @@ import {
   resolveSegmentDownloadUrl,
   deriveTessTpfUrl,
   simbadIdsQueryUrl,
+  K2_HEALTH_PROBE_TARGET,
 } from '../externalEndpoints.ts'
 
 /**
@@ -77,6 +78,18 @@ describe('mastTapQueryUrl', () => {
       param(kepler, 'QUERY').replace("'Kepler'", "'M'"),
       param(tess, 'QUERY').replace("'TESS'", "'M'"),
     )
+  })
+
+  it('builds a K2 query against the K2 collection (issue #35)', () => {
+    const q = param(mastTapQueryUrl('K2', 'ktwo201637175'), 'QUERY')
+    assert.match(q, /obs_collection='K2'/)
+    assert.match(q, /target_name='ktwo201637175'/)
+    assert.equal(
+      param(mastTapQueryUrl('Kepler', 'X'), 'QUERY').replace("'Kepler'", "'M'"),
+      param(mastTapQueryUrl('K2', 'X'), 'QUERY').replace("'K2'", "'M'"),
+      'the collection is the only axis',
+    )
+    assert.equal(K2_HEALTH_PROBE_TARGET, 'ktwo201637175', 'health check 10 probes K2-22')
   })
 
   it('percent-encodes the query so spaces and quotes survive transport', () => {
@@ -174,6 +187,16 @@ describe('resolveSegmentDownloadUrl', () => {
       decodeURIComponent(out.split('uri=')[1]),
       'mast:TESS/product/tess2022190063128-s0054-0000000185336364-0227-s_lc.fits',
     )
+  })
+
+  it('routes a K2 mast: URI through the MAST Download API (issue #35)', () => {
+    // The exact access_url shape MAST lists for K2-22's mission light curve:
+    // the inner `mast:K2/…` URI is NOT percent-encoded in the listing.
+    const inner = 'mast:K2/url/missions/k2/lightcurves/c1/201600000/37000/ktwo201637175-c01_llc.fits'
+    const out = resolveSegmentDownloadUrl(`https://mast.stsci.edu/api/v0.1/Download/file?uri=${inner}`)
+    assert.ok(out.startsWith('https://mast.stsci.edu/api/v0.1/Download/file?uri='), out)
+    assert.equal(decodeURIComponent(out.split('uri=')[1]), inner)
+    assert.notEqual(out, inner, 'a bare mast: URI is not fetchable')
   })
 
   it('upgrades a Kepler http: inner URI to https', () => {
