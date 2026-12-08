@@ -48,7 +48,7 @@ const CACHE_DIR = path.join(TEST_TMP, 'stellar-cache')
 const ROUTE_FILE = path.join(import.meta.dirname, '..', 'lightcurve', '[id]', 'route.ts')
 
 /** @description The route's light-curve CACHE_SCHEMA_VERSION (mirrored; must match). */
-const CURVE_SCHEMA_VERSION = 2
+const CURVE_SCHEMA_VERSION = 3
 
 type RouteGet = (req: Request, ctx: { params: Promise<{ id: string }> }) => Promise<Response>
 let GET: RouteGet

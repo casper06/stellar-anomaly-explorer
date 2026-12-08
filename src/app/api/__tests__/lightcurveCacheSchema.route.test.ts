@@ -46,8 +46,8 @@ import { GET as lightcurveGET } from '@/app/api/lightcurve/[id]/route'
 const CACHE_DIR = path.join(os.tmpdir(), 'stellar-cache')
 
 /** @description The route's CACHE_SCHEMA_VERSION at time of writing (mirrored — must match the route constant). */
-const CURRENT_SCHEMA_VERSION = 2
-const OLD_SCHEMA_VERSION = 1
+const CURRENT_SCHEMA_VERSION = 3
+const OLD_SCHEMA_VERSION = 2
 
 /** @description Cache file path for a `"<id>|<mission>"` key, matching the route's sanitizer. */
 function cacheFileFor(id: string, mission: string): string {

@@ -12,6 +12,7 @@ import {
   type LightcurveResolvedVia,
 } from '@/lib/anomalyDetector'
 import { readMastLightcurveColumns } from '@/lib/fitsReader'
+import { cleanPdcSegment } from '@/lib/pdcSegment'
 import {
   mastTapQueryUrl,
   mastConeSearchUrl,
@@ -101,8 +102,15 @@ const DISK_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000
  * including the ~9k-star batch cache — so potentially-truncated curves
  * are refetched with the reliable pipeline instead of served as
  * complete.
+ *
+ * v2 → v3 (issue #35): per-segment normalization changed for every
+ * mission (`cleanPdcSegment`): PDCSAP_FLUX exactly 0.0 is now treated as
+ * missing, and a segment whose median is not positive is dropped (counted
+ * as a missing segment) instead of being divided by 1. Curves with no
+ * zero-flux rows come out identical, but entries can't be told apart
+ * without refetching, so every v2 entry is invalidated.
  */
-const CACHE_SCHEMA_VERSION = 2
+const CACHE_SCHEMA_VERSION = 3
 
 /**
  * @description Max simultaneous segment (quarter/sector) downloads per
@@ -590,28 +598,25 @@ async function fetchAndParseSegment(accessUrl: string): Promise<SegmentResult> {
       return { ok: false, reason: 'permanent', detail: 'FITS parse error' }
     }
 
-    // Drop NaN rows
-    const pairs: Array<[number, number]> = []
-    for (let i = 0; i < rawTimes.length; i++) {
-      const t = rawTimes[i]
-      const f = rawFlux[i]
-      if (t != null && f != null && Number.isFinite(t) && Number.isFinite(f)) {
-        pairs.push([t, f])
-      }
+    // Drop non-finite and exactly-zero flux rows, then normalize by the
+    // segment's own median so concatenated segments join smoothly. A
+    // segment that can't be normalized (too few rows, median ≤ 0) is a
+    // permanent failure: the pool counts it as a missing segment, so the
+    // curve is flagged PARTIAL rather than absorbing a broken segment.
+    const cleaned = cleanPdcSegment(rawTimes, rawFlux)
+    const { nonFinite, zeroFlux } = cleaned.dropped
+    if (!cleaned.ok) {
+      console.error(
+        `${tag} segment ${fname} → ${cleaned.detail} (dropped ${nonFinite} non-finite, ${zeroFlux} zero-flux rows); dropping segment`,
+      )
+      return { ok: false, reason: 'permanent', detail: cleaned.detail }
     }
-    if (pairs.length < 50) {
-      console.error(`${tag} segment ${fname} → only ${pairs.length} valid rows (need 50); dropping`)
-      return { ok: false, reason: 'permanent', detail: `only ${pairs.length} valid rows` }
+    if (zeroFlux > 0) {
+      console.error(
+        `${tag} segment ${fname} → kept ${cleaned.times.length} rows; dropped ${nonFinite} non-finite, ${zeroFlux} zero-flux`,
+      )
     }
-
-    // Per-segment median normalization so concatenated segments join smoothly
-    const sortedFlux = pairs.map(p => p[1]).sort((a, b) => a - b)
-    const median = sortedFlux[Math.floor(sortedFlux.length / 2)] || 1
-    return {
-      ok: true,
-      times: pairs.map(p => p[0]),
-      flux: pairs.map(p => p[1] / median),
-    }
+    return { ok: true, times: cleaned.times, flux: cleaned.flux }
   } catch (e) {
     // The outer catch is the connection-level failure path — this is the
     // `TypeError: fetch failed` / AbortError (timeout) that archive.stsci.edu
