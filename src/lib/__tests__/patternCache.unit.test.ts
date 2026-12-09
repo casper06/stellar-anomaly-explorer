@@ -12,25 +12,25 @@
  *     specifier (`../patternCache.ts?case=N`), which gives it a fresh
  *     module instance — a test-only technique that needs no reset hook
  *     in the module itself.
- *  2. It writes one fixed file under the OS temp dir, shared with
- *     anything else on the machine that has run the app (a dev server
- *     writes it on every organic classification). The suite backs the
- *     file up and restores it, so a developer's real radar cache
- *     survives a test run.
+ *  2. It writes one fixed file under `os.tmpdir()`. `node --test` runs
+ *     test files in PARALLEL processes, and batchClassifier's suite
+ *     writes the same file, so sharing the real temp dir let one suite
+ *     delete the other's file mid-test (an intermittent CI failure).
+ *     `./isolateTmpdir.ts` — imported FIRST — gives this process a
+ *     private temp root, which also leaves a developer's real radar
+ *     cache untouched.
  *
  * Run via `npm run test:unit`.
  */
+// Must stay the FIRST import: redirects os.tmpdir() before anything else loads.
+import { TEST_TMP, restoreTmpdir } from './isolateTmpdir.ts'
 import { describe, it, before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { CLASSIFIER_VERSION, type CurvePattern } from '../curveClassifier.ts'
 
-const CACHE_FILE = path.join(os.tmpdir(), 'stellar-cache', 'pattern-cache.json')
-
-/** @description Backed-up contents of a pre-existing cache file, if any. */
-let saved: string | null = null
+const CACHE_FILE = path.join(TEST_TMP, 'stellar-cache', 'pattern-cache.json')
 
 /** @description Silences expected "malformed file" logging. */
 const realConsoleError = console.error
@@ -57,14 +57,12 @@ async function writeRaw(body: string): Promise<void> {
 /** @description A `CurvePattern` value used across the round-trip tests. */
 const PATTERN: CurvePattern = 'IRREGULAR'
 
-before(async () => {
-  try { saved = await fs.readFile(CACHE_FILE, 'utf8') } catch { saved = null }
+before(() => {
   console.error = () => {}
 })
-after(async () => {
+after(() => {
   console.error = realConsoleError
-  if (saved === null) await fs.rm(CACHE_FILE, { force: true })
-  else await writeRaw(saved)
+  restoreTmpdir()
 })
 beforeEach(async () => {
   await fs.rm(CACHE_FILE, { force: true })
