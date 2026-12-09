@@ -1,8 +1,8 @@
 /**
  * @description Data-pipeline regression test for the dip detector and the
- * curve classifier. Runs `detectDips` + `classifyCurve` against four
- * frozen real-data fixtures (gzipped MAST Kepler PDC curves in
- * `fixtures/`) and compares the results to hand-verified expected values.
+ * curve classifier. Runs `detectDips` + `classifyCurve` against nine
+ * frozen real-data fixtures (gzipped MAST Kepler, TESS and K2 PDC curves
+ * in `fixtures/`) and compares the results to hand-verified expected values.
  * Any drift — an edit to `anomalyDetector.ts`, `curveClassifier.ts`, or a
  * change in how the MAST fetch layer normalizes segments — fails loudly.
  *
@@ -143,6 +143,21 @@ const REL_DIFF_TOL = 1.5 // odd/even relative depth difference, percentage point
  *   (describe-don't-diagnose). Also pins SPARSE + confident BLS +
  *   secondary: its 0.5% transits sit below the 1% visible-dip
  *   threshold → 0 dips.
+ * - EPIC201637175 (K2-22, added 2026-12-08 for K2 support, issue #35
+ *   phase 1): the first K2 fixture. Campaign 1 mission PDC long cadence
+ *   (`ktwo201637175-c01_llc.fits`) as served by `/api/lightcurve` AFTER
+ *   the all-missions zero-flux guard and the K2-only default quality
+ *   mask (1130799): 4,022 rows → 3,538 kept (475 non-finite, 0 zero-flux,
+ *   9 quality-flagged). Freezes what the pipeline produces today,
+ *   limitations included: 6 dips (~1.1–1.2%, the variable-depth
+ *   disintegrating-planet transits that clear the 1% threshold) →
+ *   UNCERTAIN, and BLS is NOT confident — its best peak is 0.7626 d
+ *   (exactly 2× the published 0.381078 d; SDE ≈ 3.7), because the
+ *   0.5 d BLS period floor excludes the true period (tracked as #38).
+ *   Fixing #38 SHOULD move this expectation; that is the point of
+ *   pinning it. Pre-mask recon on the same file measured the same
+ *   6 dips / 0.76255 d (SDE 3.71 → 3.73 once the 9 flagged cadences
+ *   were removed).
  */
 const EXPECTED: Expectation[] = [
   {
@@ -267,6 +282,20 @@ const EXPECTED: Expectation[] = [
     bestFitPeriodDays: null,
     blsConfident: false,
     nasaPeriodDays: 3.4712803, // the KP planet — genuinely below detectability in this noise
+    oddEvenVerdict: null,
+    secondaryVerdict: null,
+  },
+  {
+    id: 'EPIC201637175',
+    label: 'K2-22 (K2 C1)',
+    dipCount: 6,
+    pattern: 'UNCERTAIN',
+    topDipLabel: 'NOTABLE',
+    topDipPeakTime: 1997.94, // BKJD (K2 shares Kepler's BJDREFI)
+    topDipDepth: 0.0122,
+    bestFitPeriodDays: null,
+    blsConfident: false, // best peak 0.7626 d = 2× the published period, SDE ≈ 3.7
+    nasaPeriodDays: 0.381078,
     oddEvenVerdict: null,
     secondaryVerdict: null,
   },

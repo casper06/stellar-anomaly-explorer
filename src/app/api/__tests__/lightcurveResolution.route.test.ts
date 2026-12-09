@@ -7,12 +7,17 @@
  *   - identity lists only a TIC → TESS;
  *   - every listed id has an EMPTY listing → `no-coverage` (NOT OBSERVED)
  *     and the cone search is NEVER called;
+ *   - `checkedMissions` on unavailable responses names exactly the
+ *     missions queried (issue #35): the listed KIC/TIC missions on the
+ *     identity path, Kepler + TESS once the cone runs, the id's own
+ *     mission for a catalog id, none when MAST was never asked;
  *   - rows but no light curve → `no-product` (NO LIGHT CURVE), no cone;
  *   - an unreadable listing (429) keeps coverage unknown → its reason, no
  *     cone;
  *   - identity a confirmed miss / unreachable on every SIMBAD front / no
  *     KIC or TIC → the cone search runs, `resolvedVia: 'cone'`;
- *   - EPIC ids skip identity (no K2 path yet, #35) and keep the cone;
+ *   - (EPIC ids are K2 mission ids since issue #35 and never reach this
+ *     path — pinned in `lightcurveK2.route.test.ts`);
  *   - a light curve already cached for the id is served with ZERO network
  *     calls (remembered resolution), keeping its `resolvedVia`;
  *   - aborted MAST queries (cone, per-target listing, mission-id listing)
@@ -48,7 +53,7 @@ const CACHE_DIR = path.join(TEST_TMP, 'stellar-cache')
 const ROUTE_FILE = path.join(import.meta.dirname, '..', 'lightcurve', '[id]', 'route.ts')
 
 /** @description The route's light-curve CACHE_SCHEMA_VERSION (mirrored; must match). */
-const CURVE_SCHEMA_VERSION = 2
+const CURVE_SCHEMA_VERSION = 3
 
 type RouteGet = (req: Request, ctx: { params: Promise<{ id: string }> }) => Promise<Response>
 let GET: RouteGet
@@ -335,6 +340,18 @@ describe('lightcurve route — identity-first resolution (issue #37)', () => {
     assert.equal(body.reason, 'no-coverage')
     assert.equal(body.resolvedVia, 'identity')
     assert.equal(stub.count('cone'), 0, 'empty listings are final — no fall-through to the cone search')
+    assert.deepEqual(body.checkedMissions, ['Kepler', 'TESS'], 'both listed ids were queried')
+  })
+
+  it('an identity listing only a KIC, empty → checkedMissions names Kepler alone (TESS was never asked)', async () => {
+    const id = 'HIP900050'
+    stub.install({ simbad: { cds: { ids: ['KIC 5555555'] } }, listings: { kplr005555555: 'empty' } })
+    const body = await call(id)
+    assert.equal(body.reason, 'no-coverage')
+    assert.equal(body.resolvedVia, 'identity')
+    assert.deepEqual(body.checkedMissions, ['Kepler'])
+    assert.equal(stub.count('list:TESS'), 0)
+    assert.equal(stub.count('cone'), 0)
   })
 
   it('rows but no light curve on every listed id → NO LIGHT CURVE, no cone search', async () => {
@@ -377,6 +394,7 @@ describe('lightcurve route — identity-first resolution (issue #37)', () => {
     assert.equal(body.source, 'unavailable')
     assert.equal(body.reason, 'no-coverage')
     assert.equal(body.resolvedVia, 'cone')
+    assert.deepEqual(body.checkedMissions, ['Kepler', 'TESS'], 'the cone search covers exactly Kepler + TESS')
     assert.equal(stub.count('cone'), 1)
     assert.equal(stub.count('simbad:cfa'), 0, 'a well-formed miss is final on the primary front')
   })
@@ -400,15 +418,6 @@ describe('lightcurve route — identity-first resolution (issue #37)', () => {
     const body = await call(id)
     assert.equal(body.resolvedVia, 'cone')
     assert.equal(stub.count('list:'), 0)
-    assert.equal(stub.count('cone'), 1)
-  })
-
-  it('EPIC ids skip identity (no K2 path, #35) and keep the cone search', async () => {
-    const id = 'EPIC900000011'
-    stub.install({ cone: 'empty' })
-    const body = await call(id)
-    assert.equal(body.resolvedVia, 'cone')
-    assert.equal(stub.count('simbad'), 0)
     assert.equal(stub.count('cone'), 1)
   })
 })
@@ -440,6 +449,7 @@ describe('lightcurve route — timeout reason (issue #37)', () => {
     assert.equal(body.source, 'unavailable')
     assert.equal(body.reason, 'timeout')
     assert.equal(body.resolvedVia, 'mission-id')
+    assert.deepEqual(body.checkedMissions, ['Kepler'], 'a KIC id is checked in Kepler only')
   })
 
   it('a non-timeout transport failure still reports "fetch-error"', async () => {
@@ -472,6 +482,7 @@ describe('lightcurve route — every response carries resolvedVia', () => {
     assert.equal(body.source, 'unavailable')
     assert.ok('resolvedVia' in body, 'the field is present')
     assert.equal(body.resolvedVia, null)
+    assert.deepEqual(body.checkedMissions, [], 'MAST was never asked, so no mission may be named')
     assert.deepEqual(stub.calls, [])
   })
 

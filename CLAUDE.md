@@ -64,6 +64,14 @@ src/
     batchClassifier.ts    # Shared runtime state + worker for the batch classify job
     selectStar.ts         # Shared "select + fly + fetch curve" flow used by clicks and search
     externalEndpoints.ts  # Single source of truth for all external URLs (routes + health check import it)
+    mastTargets.ts        # Pure: star id → MAST {mission, target_name} (KIC/TIC/EPIC),
+                          # the per-mission PDC light-curve file filter, and the
+                          # segment unit (quarters / campaigns / sectors)
+    pdcSegment.ts         # Pure: one PDC segment → cleaned + median-normalized
+                          # (non-finite AND exact-0.0 flux dropped, ≤0 median
+                          # rejected; optional K2 quality bitmask)
+    identityResolver.ts   # Shared SIMBAD identity resolver + cache (used by
+                          # /api/identity AND /api/lightcurve's identity step)
     simbadIds.ts          # Pure SIMBAD TAP response → SimbadIdentity parser +
                           # selectDisplayNames (panel "also known as" filtering);
                           # app-side, NOT engine
@@ -83,7 +91,7 @@ packages/
                           # package.json (tsup build → ESM+CJS+d.ts, own
                           # npm install). NOT published to npm yet.
 scripts/
-    external-health.mjs   # npm run test:external-health — live probe of the 7 external contracts
+    external-health.mjs   # npm run test:external-health — live probe of the 10 external contracts
     capture-simbad-fixtures.mjs # Refreezes the 4 SIMBAD identity fixtures (live network)
 docs/
     KNOWLEDGE_BASE.md     # Permanent record of confirmed findings + design decisions
@@ -148,7 +156,12 @@ For type aliases and interfaces, a single `@description` block is enough; docume
 - Global progress bar in the header: `EXPLORED: N / TOTAL (P.P%)` based on intersection of visited set and anomaly subset
 - Light-curve classifier (`lib/curveClassifier.ts`): measures periodicity, depth consistency, dominant dip shape (U/V), and baseline RMS for each curve. Surfaces a descriptive pattern label (PERIODIC_UNIFORM / IRREGULAR / HIGH_VARIABILITY / SPARSE) in the fullscreen overlay's top-left readout. Strictly descriptive — never asserts a physical cause
 - **TESS light curves**: `/api/lightcurve` fetches both Kepler quarters (KIC/kepid → `kplrNNNNNNNNN`) and TESS sectors (TIC → bare integer target_name). Same FITS reader (`readMastLightcurveColumns`) — verified same BINTABLE + column names. Mission-aware gap threshold: 5 days for Kepler quarters, 2 days for TESS sectors. Axis label switches BKJD ↔ TJD based on which mission served the data.
-- **On-demand analysis for any star**: VIEW LIGHT CURVE is always visible in the AnomalyPanel — even for Hipparcos background stars. The route position-cone-searches MAST when the id isn't a KIC/TIC/EPIC catalog id; if nothing was observed at that position the panel shows "DATA UNAVAILABLE — this star has not been observed by Kepler or TESS". On-demand fetches NEVER return synthetic data, in any environment.
+- **K2 light curves** (issue #35 phase 1, 2026-12-08): EPIC ids fetch
+  the K2 mission PDC long-cadence campaigns (`ktwo…-cNN_llc.fits`
+  only — no HLSPs, no short cadence), K2-only default quality mask,
+  labelled CAMPAIGNS with a pointing-drift caveat. Details and limits
+  in `/api/lightcurve/[id]` → "K2 support".
+- **On-demand analysis for any star**: VIEW LIGHT CURVE is always visible in the AnomalyPanel — even for Hipparcos background stars. When the id isn't a KIC/TIC/EPIC catalog id the route resolves the star through its SIMBAD KIC/TIC ids and cone-searches MAST only as a last resort (issue #37 — see `/api/lightcurve/[id]` → "Resolution order"); only a confirmed `no-coverage` answer shows NOT OBSERVED, naming only the missions actually queried (`checkedMissions` — "no Kepler or TESS record" after the cone search, "no K2 record … K2 did not observe it" for an EPIC), while a slow MAST is reported as a timeout, never as absence. On-demand fetches NEVER return synthetic data, in any environment.
 - **Selection reticle in the 3D sky**: a "you are here" cyan crosshair-in-ring marker that follows the currently-selected star at any FOV. Distinct from the flagged white ring (thinner/static/anomaly-only) and the anomaly pulse (mission-colored, FOV-gated). Clears when the AnomalyPanel is closed.
 - First-run onboarding overlay (persists dismissal in localStorage)
 - FOV-based zoom (wheel changes camera FOV, telescope-style) with damping
@@ -324,6 +337,13 @@ For type aliases and interfaces, a single `@description` block is enough; docume
 
 ### Next features 🚀
 - More Kepler/K2/TESS anomaly seeds beyond the current 11
+- **K2 support phases 2–4 (issue #35)**: phase 1 (EPIC ids → K2
+  mission PDC light curves) shipped 2026-12-08 — see `/api/lightcurve`
+  → "K2 support". Remaining: K2 in the position cone search (phase 2),
+  K2 catalog ingestion (phase 3), K2 centroid vetting (phase 4 —
+  recommended AGAINST: K2's ~6 h roll drift moves stars across
+  pixels, breaking the in- vs out-of-transit difference-image
+  assumption).
 - **Celestial orientation phase 2 — minimap boundary overlay**: faint
   constellation boundary polylines on the existing sky Minimap. Phase
   1 (labels + visibility, see "What works") shipped 2026-07-09; the
@@ -405,7 +425,7 @@ KOI/TOI/stars routes import their TAP/VizieR URLs from here; the
 identity route imports `simbadIdsQueryUrl` from here.
 
 ### External-dependency health check (`npm run test:external-health`)
-Live-network probe of the 7 external contracts, using the exact
+Live-network probe of the 10 external contracts, using the exact
 `externalEndpoints.ts` constants. NOT part of `npm test` (which stays
 offline/fast). Each check verifies the CONTRACT, not just reachability:
 Hipparcos required columns present; KOI schema; TOI `tid` column
@@ -418,7 +438,15 @@ pixel-vetting implementation never builds on an unwatched assumption
 (ranged GET, first FITS block magic only — never the ~47 MB sector
 file); and **SIMBAD TAP identity resolution** — JSON envelope (vs the
 VOTable XML error envelope), `main_id`/`ids` columns by name, and
-Tabby's Star still resolving with its KIC + a TIC cross-id. Exit 0 =
+Tabby's Star still resolving with its KIC + a TIC cross-id; Gaia DR3
+TAP; the **MAST cone search** (#9) under the SAME
+`MAST_CONE_TIMEOUT_MS` production uses (issue #37 — the probe used to
+allow 180 s while the route aborted at 30 s); and the **K2 light
+curve** (#10, issue #35) — the K2 ObsCore listing for
+`K2_HEALTH_PROBE_TARGET` (`ktwo201637175` = K2-22) must yield a
+mission PDC file through the production filter, its `mast:K2/` URI
+must resolve to the Download API, and the file must download and
+parse with `TIME`/`PDCSAP_FLUX`/`SAP_QUALITY`. Exit 0 =
 all healthy, 1 = any failure. Designed
 to catch the class of silent contract change (VizieR column rename,
 endpoint move) that degraded the app to a fallback undetected. It
@@ -539,21 +567,72 @@ of 11 when missing. `colorIndex` defaults to 0.65 (solar-yellow) since
 TAP doesn't return photometric color.
 
 ### `/api/lightcurve/[id]`
-Serves BOTH Kepler and TESS PDC light curves via one route. Dispatch
-based on id prefix — `identifyMastTarget(id)` returns
-`{ mission, targetName }` or null:
+Serves Kepler, K2 and TESS PDC light curves via one route. Mission-id
+dispatch is `identifyMastTarget(id)` in `lib/mastTargets.ts` (pure,
+unit-tested), which returns `{ mission, targetName }` or null:
 - **`KIC{N}` / bare numeric** → Kepler collection. `targetName =
   kplrNNNNNNNNN` (9-digit zero-padded). Verified against MAST VO-TAP.
 - **`TIC{N}`** → TESS collection. `targetName` is the **bare TIC
   integer** (no `TIC` prefix, no padding — verified live; the padded
   or prefixed forms return zero rows in `ivoa.obscore`).
-- **Anything else** (HIP*, SYN*, EPIC*, etc.) → null → the route
-  falls through to the on-demand cone search if `?ra=…&dec=…` were
-  provided, else returns `unavailable` immediately.
+- **`EPIC{N}`** → K2 collection (issue #35). `targetName =
+  ktwo{N}` (the EPIC digits verbatim — always 9). See "K2 support"
+  below.
+- **Anything else** (HIP*, SYN*, …) → null → the position-only
+  resolution chain below when `?ra=…&dec=…` were provided, else
+  `unavailable` immediately with `resolvedVia: null` (MAST is not
+  queried).
+
+**Resolution order** (issue #37). Every response carries
+`resolvedVia: 'mission-id' | 'identity' | 'cone' | null` so the path
+is labeled, never silent:
+1. **Mission id** (KIC/TIC/EPIC/bare kepid) → straight to the fetch
+   pipeline in that id's own mission (`'mission-id'`). No identity
+   lookup, no cone search, and no cross-mission fallback: an EPIC
+   whose K2 listing is empty is `no-coverage`, full stop.
+2. Position-only ids, in this order:
+   1. **Cache** — a curve already cached for this id, found through
+      the remembered resolution (`lc-resolution-<id>.json`, schema-
+      versioned, same TTL as the curve cache, L1 LRU mirror) with
+      ZERO network calls.
+   2. **Identity** — the star's SIMBAD record via the shared
+      `lib/identityResolver.ts` (same resolver + cache as
+      `/api/identity`): its KIC and/or TIC listed in parallel, TESS
+      preferred when both have a curve (`'identity'`). If identity
+      settles the answer WITHOUT a curve, that answer is final — no
+      cone search.
+   3. **Cone search** — LAST resort, only when identity was a
+      confirmed miss, unreachable on every SIMBAD front, or listed no
+      KIC/TIC (`'cone'`). `resolveTargetByPosition` runs
+      `CONTAINS(POINT, CIRCLE(ra, dec, 0.001°))` across the Kepler
+      and TESS collections (NOT K2 — phase 2 of #35), TESS preferred.
+      It aborts at the shared **`MAST_CONE_TIMEOUT_MS` = 30 s**
+      (`externalEndpoints.ts`, the same constant health check #9
+      uses). Measured 2026-12-07: the densest ObsCore regions (Kepler
+      field, TESS CVZ) never answered within 240 s, so no tolerable
+      timeout fixes the cone — that is why identity comes first.
+
+**Failure reasons**: an `unavailable` response carries `reason` +
+a human `error` detail: `rate-limited`, `no-coverage` (MAST consulted,
+nothing there — the ONLY reason that licenses "not observed" copy),
+`no-product` (observations exist but no plottable PDC light curve),
+`timeout` (our own client-side abort — `MAST_TAP_TIMEOUT_MS` 60 s on
+listings, `MAST_CONE_TIMEOUT_MS` 30 s on the cone: MAST was too slow,
+coverage UNKNOWN, a retry may work), `fetch-error` (anything else,
+e.g. a MAST TAP HTTP 500 envelope — observed intermittently live).
+Unavailable responses also carry **`checkedMissions`** (issue #35): the
+mission archives MAST was ACTUALLY queried in — the id's own mission for
+a KIC/TIC/EPIC, the KIC/TIC missions an identity lookup listed, Kepler +
+TESS once the cone search ran, empty when MAST was never asked. The NOT
+OBSERVED copy (`describeNotObserved` in `lib/mastTargets.ts`) names
+exactly these and nothing else: an EPIC says "K2 did not observe it",
+a KIC-only identity names Kepler alone, the cone path keeps the "Kepler
+or TESS … Neither mission pointed at it" wording. Never claim a mission
+was checked when it wasn't.
 
 **Query params**:
-- `ra`, `dec` — position hint. Required by the on-demand path (any
-  id not KIC/TIC) so the route can cone-search MAST for coverage.
+- `ra`, `dec` — position hint. Required by the position-only path
+  (any id that is not KIC/TIC/EPIC).
 - `onDemand=1` — disables the dev-only synthetic fallback even in
   dev. The client sets this whenever the star id is NOT a
   KIC/TIC/EPIC catalog id, so Hipparcos background clicks get "real
@@ -562,37 +641,87 @@ based on id prefix — `identifyMastTarget(id)` returns
 **Fetch pipeline** (one ADQL query per mission target, ~1 sync round-
 trip):
 - `SELECT TOP 100 obs_id, access_url, access_format FROM ivoa.obscore
-  WHERE obs_collection='<Kepler|TESS>' AND dataproduct_type='timeseries'
+  WHERE obs_collection='<Kepler|K2|TESS>' AND dataproduct_type='timeseries'
   AND target_name='<targetName>'`
-- Filter response rows to PDC lightcurve files: `_llc.fits` for
-  Kepler, `_lc.fits` for TESS. TESS filter also rejects
-  `_fast-lc.fits` (20-second cadence — we use the 2-min standard) and
-  `_llc.fits` (which contains `_lc.fits` as a substring but is
-  Kepler). URL / path must include a TESS indicator (`mast:TESS/`,
-  `/tess/`, `/tess20…`) to distinguish.
-- Download all segments in parallel (up to 100 — TESS continuous-
-  viewing-zone stars can have 50+ sectors). Parse each via
-  `lib/fitsReader.ts` (same reader for both missions — verified same
-  BINTABLE structure and same `TIME` + `PDCSAP_FLUX` column names).
-  Normalize each segment by its own median (Kepler throughput and
-  TESS pointing/aperture drift both cause seam jumps).
-- TESS access_urls use a `mast:TESS/product/…` URI scheme. The route
-  rewrites them to `https://mast.stsci.edu/api/v0.1/Download/file?uri=…`
-  (the Download API accepts the raw `mast:` URI). Kepler URLs use
-  `archive.stsci.edu` paths via the existing `uri=` extraction.
-- Kepler quarters carry `TIME = BJD − 2454833` (BKJD); TESS sectors
-  carry `TIME = BJD − 2457000` (TJD). Both are just linear day
-  offsets for the consumer — dip detection and gap detection work
-  identically, only the axis label differs.
+- Filter response rows to PDC lightcurve files
+  (`isPdcLightcurveUrl` in `lib/mastTargets.ts`): `_llc.fits` for
+  Kepler, `_lc.fits` for TESS, the anchored K2 rule below for K2.
+  TESS filter also rejects `_fast-lc.fits` (20-second cadence — we
+  use the 2-min standard) and `_llc.fits` (which contains `_lc.fits`
+  as a substring but is Kepler). URL / path must include a TESS
+  indicator (`mast:TESS/`, `/tess/`, `/tess20…`) to distinguish.
+- Download segments through a bounded pool with retries. Parse each
+  via `lib/fitsReader.ts` (same reader for all three missions —
+  verified same BINTABLE structure and same `TIME` + `PDCSAP_FLUX`
+  column names), then clean + normalize via `cleanPdcSegment`
+  (`lib/pdcSegment.ts`), each segment by its own median (Kepler
+  throughput, K2 pointing, TESS pointing/aperture drift all cause
+  seam jumps).
+- **Invalid-flux guard (all missions, issue #35 D3)**: non-finite
+  flux AND flux of exactly `0.0` are dropped as missing (K2-138's
+  C19 file carries 385 of 723 finite rows as exact zeros — an unfilled
+  fill value, not a measurement; normalized naively they drew a 100%
+  "dip" across the campaign gap). A segment whose median is ≤ 0 or
+  non-finite, or that keeps < 50 rows, is DROPPED and counts as
+  missing in `segments` (→ PARTIAL); the old `median || 1` fallback
+  is gone. Verified a no-op on every Kepler/TESS regression fixture
+  (none contains an exact zero) — fixtures byte-identical.
+- TESS and K2 access_urls use `mast:TESS/…` / `mast:K2/…` URIs;
+  `resolveSegmentDownloadUrl` rewrites both to
+  `https://mast.stsci.edu/api/v0.1/Download/file?uri=…` (a bare
+  `mast:` URI is not fetchable). Kepler URLs use `archive.stsci.edu`
+  paths via the existing `uri=` extraction.
+- Kepler quarters AND K2 campaigns carry `TIME = BJD − 2454833`
+  (BKJD — K2 files share Kepler's `BJDREFI`); TESS sectors carry
+  `TIME = BJD − 2457000` (TJD). All linear day offsets for the
+  consumer — only the axis label differs.
 
-**Cone-search fallback** (on-demand path): when `identifyMastTarget`
-returns null but `ra`/`dec` are supplied, run
-`resolveTargetByPosition` — a `CONTAINS(POINT, CIRCLE(ra, dec, 0.001°))`
-ADQL query across BOTH Kepler and TESS collections. If any row
-comes back, use its `target_name` and `obs_collection` as if it were
-a KIC/TIC id and continue through the fetch pipeline. Prefers TESS
-when both missions cover the position (broader sky coverage, more
-current).
+**K2 support (issue #35 phase 1 of 4, 2026-12-08)** — honest K2
+mission photometry for EPIC ids:
+- **Product: mission PDC long cadence ONLY** —
+  `ktwo<9-digit EPIC>-c<NN|NNN>_llc.fits` under
+  `missions/k2/lightcurves/`. The filter is anchored on BOTH the
+  filename (`^ktwo\d{9}-c\d{2,3}_llc\.fits$`) and the path, and
+  rejects every HLSP sharing the K2 collection (K2SFF, K2VARCAT,
+  EVEREST, K2SC, POLAR — POLAR even uses an `_llc.fits` suffix and
+  sits under `obs_collection='K2'`), short cadence `_slc`, TPFs and
+  previews. Three-digit campaigns are real: campaigns 10/11 were
+  split (`c102`, `c111`, `c112`, verified live), so the filter takes
+  `c\d{2,3}`.
+- **Quality mask (K2 ONLY)**: `SAP_QUALITY` is read for K2 and rows
+  with any bit of `K2_DEFAULT_QUALITY_BITMASK = 1130799` are dropped —
+  Lightkurve's `KeplerQualityFlags.DEFAULT_BITMASK` (AttitudeTweak 1,
+  SafeMode 2, CoarsePoint 4, EarthPoint 8, Desat 32, ManualExclude
+  256, DetectorAnomaly 16384, NoData 65536, ThrusterFiring 1048576;
+  bit table cited in `pdcSegment.ts`). The HARD-mask extras are
+  deliberately NOT applied. Kepler/TESS ingestion is unchanged (no
+  quality filtering).
+- **`gapDays` = 2 for K2** (measured): routine K2 cadence holes peak at
+  ~0.16 d (thruster-firing / masked cadences), while real
+  interruptions are 2.90 d (C1 mid-campaign) and 5.27 d (C12); Kepler's
+  5 d would bridge the 2.90 d gap with a diagonal line.
+- **UI**: K2 curves say CAMPAIGNS (`segmentUnitFor`: PARTIAL badge,
+  readout, loading narration "Found K2 campaigns for this target"),
+  and a K2 caveat — same amber treatment as the PARTIAL notice, in the
+  side panel and the fullscreen readout (`data-testid="k2-caveat"`):
+  "K2 photometry contains pointing-drift systematics (thruster firings
+  about every 6 h), so some dips may be instrumental." NOT OBSERVED for
+  an EPIC names K2 only (`checkedMissions`, above), and the chart's
+  gap hover says "K2 coverage gap — campaign interruption or time
+  between campaigns". HUD source tags,
+  StarField marker themes and the centroid route are UNCHANGED
+  (centroid stays Kepler | TESS).
+- **Limits (deliberately out of scope)**: no K2 in the cone search
+  (phase 2), no K2 catalog ingestion (phase 3), no K2 centroid
+  vetting, no engine change, no `CLASSIFIER_VERSION` bump. Ultra-short
+  periods below the BLS 0.5 d floor alias (K2-22's 0.381 d planet
+  reads BLS 0.7626 d, not confident — #38; the K2-22 regression
+  fixture pins today's output so fixing #38 moves it on purpose).
+- Live, measured 2026-12-08 (production mode, empty cache): K2-22 →
+  1/1 campaign, 3,538 rows kept (475 non-finite, 9 quality-flagged),
+  6 dips, UNCERTAIN; WASP-47 → PERIODIC_UNIFORM, BLS 4.1599 d;
+  K2-138 → 2/2 campaigns, C19 keeps 338 rows (385 zero + 17
+  non-finite dropped), 4 dips, none spanning the ~552 d campaign gap.
 
 **Response shape**:
 ```
@@ -601,8 +730,12 @@ current).
   flux: number[],
   source: 'real' | 'unavailable' | 'synthetic',
   provenance: { sourceName, mission, dataType },
-  mission: 'Kepler' | 'TESS' | null,
-  gapDays: number   // 5 for Kepler, 2 for TESS
+  mission: 'Kepler' | 'K2' | 'TESS' | null,
+  gapDays: number,  // 5 for Kepler, 2 for K2 and TESS
+  segments?: { recovered, expected },  // quarters / campaigns / sectors
+  partial?: boolean,                   // recovered < expected
+  resolvedVia: 'mission-id' | 'identity' | 'cone' | null,
+  reason?, error?, checkedMissions?    // only when source is 'unavailable'
 }
 ```
 
@@ -611,7 +744,8 @@ Kepler has 1–4 day inter-quarter gaps → 5 is safe. TESS sector
 boundaries are typically ~1 day → 2 is tighter and still safely
 above the 2-min intra-sector cadence. If Kepler's 5-day threshold
 were used for TESS the canvas would draw a diagonal line across
-every sector boundary, fusing them.
+every sector boundary, fusing them. K2 uses 2 as well (measured —
+see "K2 support" above).
 
 **Two-level cache** (both mission PDC products are static, so
 caching is safe):
@@ -623,7 +757,10 @@ caching is safe):
   independently — rare but the right semantics.
 
 **L2 entries are schema-versioned** (`CACHE_SCHEMA_VERSION` in the
-route; currently 1). Each entry stores `schemaVersion`, `fetchedAt`
+route; currently **3** — v3 = the all-missions zero-flux / invalid-
+median guard of issue #35, which can drop rows and whole segments; K2
+quality masking rides on the same version because no K2 entry existed
+before it). Each entry stores `schemaVersion`, `fetchedAt`
 (ISO timestamp), `sampleCount`, and `segmentFiles` (the archive
 filenames that parsed successfully) BEFORE the times/flux arrays, so
 `head`-ing the JSON answers "when / which schema / which segments"
@@ -649,7 +786,7 @@ read. Log prefix includes mission tag.
 
 Do NOT use the legacy `mast.stsci.edu/api/v0/invoke` Mashup endpoint —
 it hangs indefinitely as of 2026. The VO-TAP service is the
-replacement for both Kepler and TESS.
+replacement for Kepler, K2 and TESS.
 
 ### Fallback policy (important)
 **Synthetic data is never shown to production users, and never for
@@ -669,7 +806,8 @@ on-demand clicks in any environment.** When the real MAST fetch fails:
 The client `fetchLightcurve(id, { ra, dec, onDemand })` passes
 through to the route with matching query params. `StarField.selectStar`
 sets `onDemand: !/^(KIC|TIC|EPIC)\d+$/.test(id)` and always includes
-the star's RA/Dec so the cone-search path has what it needs.
+the star's RA/Dec so the position-only path (identity, then cone) has
+what it needs.
 
 ### `/api/centroid/[id]` (pixel-level vetting, Kepler + TESS)
 - GET with required `period` / `epoch` (BKJD/TJD) / `duration` (hours)
@@ -1607,9 +1745,12 @@ the readout returns null in that case.
 
 ### Data regression test (`npm run test:data`)
 `src/lib/__tests__/dataRegression.test.ts` runs `detectDips` +
-`classifyCurve` against eight frozen real-data fixtures
-(`src/lib/__tests__/fixtures/*.json.gz`, gzipped MAST Kepler PDC
-curves captured 2026-07-02/03 and 2026-07-06) and compares to
+`classifyCurve` against nine frozen real-data fixtures
+(`packages/stellar-vetting-engine/tests/fixtures/*.json.gz`, gzipped
+MAST Kepler PDC curves captured 2026-07-02/03 and 2026-07-06, one TESS
+curve 2026-07-07, and the K2-22 campaign-1 K2 curve 2026-12-08 —
+6 dips, UNCERTAIN, BLS not confident at 0.7626 d, see "K2 support")
+and compares to
 hand-verified expected values (dip count, pattern label, top-dip
 label / peak time / depth, best-fit period, odd/even verdict +
 relative depth difference, secondary-eclipse verdict + depth). Fails
@@ -1666,6 +1807,7 @@ BEFORE and AFTER touching the listed area:**
 | Touching | Run |
 |---|---|
 | `anomalyDetector` / `curveClassifier` / `fitsReader` / `fitsCore` / `/api/lightcurve` fetch or normalization | `npm run test:data` + `npm run test:unit` |
+| `mastTargets` / `pdcSegment` / `/api/lightcurve` resolution or K2 path | `npm run test:unit` + `npm run test:routes` + `npm run test:data` (`lightcurveK2.route.test.ts`, `lightcurveResolution.route.test.ts`, `lightcurveCacheSchema.route.test.ts`; K2-22 fixture in test:data) |
 | `tpfReader` / `centroidVet` / `/api/centroid` | `npm run test:data` + `npm run test:unit` (centroid fixtures live in test:data) |
 | `selectStar` / `store` / `persistence` | `npm run test:unit` (+ `test:e2e` if the selection flow changed) |
 | `simbadIds` / `catalogMembership` / `/api/identity` / `identityClient` | `npm run test:unit` + `npm run test:routes` (frozen SIMBAD fixtures live in `src/lib/__tests__/fixtures/simbad/`) |
@@ -1733,6 +1875,13 @@ hand:
   ZERO `/api/identity` requests and one Enter fires exactly one.
   `/api/identity/*` is intercepted and served from the frozen SIMBAD
   fixtures, so the suite never puts CI traffic on CDS.
+- `k2-lightcurve.spec.ts` — issue #35: picking the K2-22 seed shows
+  REAL K2 data with CAMPAIGNS wording (loading narration, PARTIAL
+  badge), the K2 pointing-drift caveat in the panel and the
+  fullscreen readout, the K2 gap-hover wording over the fixture's real
+  2.9-day C1 gap, and an EPIC no-coverage answer that names K2 only. `/api/lightcurve/EPIC201637175` is served from
+  the engine's frozen K2-22 fixture (selection-race pattern) and
+  `/api/identity/*` is stubbed as a SIMBAD miss (no CDS traffic).
 Full E2E run ≈ 3–5 min warm; first-ever run adds the chromium
 download and cold catalog fetches.
 
@@ -1780,7 +1929,13 @@ download and cold catalog fetches.
   This is the "I'm lost, take me back to the overview" gesture.
 - **Hover over an inter-quarter gap**: shows a subtle monospace tooltip
   ("Kepler observation gap — telescope reorientation · N.N days") so
-  users understand the black bands aren't missing/corrupted data. The
+  users understand the black bands aren't missing/corrupted data.
+  Mission-aware since issue #35 (`describeObservationGap` in
+  `lib/mastTargets.ts`, fed by the `mission` prop): K2 reads "K2
+  coverage gap — campaign interruption or time between campaigns"
+  (the two can be the same length, so the copy doesn't guess), TESS
+  "TESS coverage gap — between sectors, or an interruption within a
+  sector"; Kepler and unknown keep the Kepler text. The
   gap regions are memoized once per dataset from the existing `times`
   array (any `times[i+1] - times[i] > GAP_DAYS` qualifies). Tooltip is
   suppressed when a dip tooltip is also active, so the two never

@@ -10,8 +10,7 @@
  * the plain-Node health-check harness can import it without pulling in the
  * Next.js server bundle.
  *
- * Eight external contracts are represented, matching the eight health
- * checks:
+ * Ten external contracts are represented, matching the ten health checks:
  *   1. VizieR (Hipparcos catalog)                → `VIZIER_HOSTS` + `vizierHipUrl()`
  *      — CDS primary, CfA and IDIA mirrors (issue #39).
  *   2. NASA Exoplanet Archive KOI (Kepler)       → `KOI_TAP_URL`
@@ -30,7 +29,14 @@
  *      — used by /api/gaia's descriptive engine (RUWE + RV-variability +
  *      phot-variable reading). The health check body-sniffs for the C1
  *      HTTP-200-HTML outage mode, not just the status code.
+ *   9. MAST cone search (position resolution)   → `mastConeSearchUrl()`
+ *      + `MAST_CONE_TIMEOUT_MS`.
+ *  10. K2 mission light curves (issue #35)      → `mastTapQueryUrl('K2', …)`
+ *      + `resolveSegmentDownloadUrl()` on a `mast:K2/` URI, probed at
+ *      `K2_HEALTH_PROBE_TARGET`.
  */
+import type { LightcurveMission } from './anomalyDetector'
+
 
 /** @description Which VizieR front served a Hipparcos response. Labeled, never silent. */
 export type VizierHostId = 'cds' | 'cfa' | 'idia'
@@ -178,11 +184,13 @@ export const MAST_TAP_BASE = 'https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync'
  * @description Builds the MAST VO-TAP query URL for one mission's
  * timeseries products for a single target. Shared by the lightcurve
  * route (production) and the health check (probe against a known target).
+ * The mission name IS the ObsCore `obs_collection` value (`Kepler`,
+ * `K2`, `TESS` — verified live for all three).
  * @param mission Which mission collection to query.
  * @param targetName Archive target name (mission-specific format).
  * @returns Fully-formed GET URL against `MAST_TAP_BASE`.
  */
-export function mastTapQueryUrl(mission: 'Kepler' | 'TESS', targetName: string): string {
+export function mastTapQueryUrl(mission: LightcurveMission, targetName: string): string {
   const adql = `SELECT TOP 100 obs_id, access_url, access_format FROM ivoa.obscore WHERE obs_collection='${mission}' AND dataproduct_type='timeseries' AND target_name='${targetName}'`
   const params = new URLSearchParams({
     LANG: 'ADQL',
@@ -261,8 +269,9 @@ export const MAST_CONE_TIMEOUT_MS = 30000
  * @description Rewrites a TAP `access_url` into a directly-downloadable
  * archive URL. Shared by the lightcurve route's segment fetcher and the
  * health check's MAST-download probe so both resolve URLs identically.
- * TESS `mast:TESS/...` URIs route through the MAST Download API; Kepler
- * `http://archive...` URLs are upgraded to HTTPS.
+ * TESS `mast:TESS/...` and K2 `mast:K2/...` URIs (issue #35) route
+ * through the MAST Download API — a bare `mast:` URI is not fetchable;
+ * Kepler `http://archive...` URLs are upgraded to HTTPS.
  * @param accessUrl TAP-provided access_url.
  * @returns Downloadable HTTPS URL.
  */
@@ -270,7 +279,7 @@ export function resolveSegmentDownloadUrl(accessUrl: string): string {
   const uriMatch = accessUrl.match(/[?&]uri=([^&]+)/)
   if (uriMatch) {
     const inner = decodeURIComponent(uriMatch[1])
-    if (inner.startsWith('mast:TESS/')) {
+    if (inner.startsWith('mast:TESS/') || inner.startsWith('mast:K2/')) {
       return `https://mast.stsci.edu/api/v0.1/Download/file?uri=${encodeURIComponent(inner)}`
     }
     return inner.replace(/^http:\/\//, 'https://')
@@ -292,6 +301,14 @@ export const MAST_HEALTH_PROBE_TARGET = 'kplr008462852'
  * `-s_lc.fits` row is guaranteed in the TAP listing.
  */
 export const TESS_TPF_HEALTH_PROBE_TARGET = '185336364'
+
+/**
+ * @description K2 target (ObsCore `target_name`) used by health check 10:
+ * K2-22 = EPIC 201637175, one of the app's seeds, with a campaign-1
+ * mission PDC long-cadence file (`ktwo201637175-c01_llc.fits`) served
+ * through the MAST Download API (issue #35).
+ */
+export const K2_HEALTH_PROBE_TARGET = 'ktwo201637175'
 
 /**
  * @description Derives a TESS Target Pixel File download URL from a TESS

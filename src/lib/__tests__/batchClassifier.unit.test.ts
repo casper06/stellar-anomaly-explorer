@@ -18,24 +18,28 @@
  *   - cancellation,
  *   - per-star error isolation.
  *
- * The pattern cache writes to one shared temp file, so the suite backs
- * it up and restores it (a dev server's real radar cache lives there).
+ * The pattern cache writes one fixed file under `os.tmpdir()`, and
+ * patternCache's suite (a parallel `node --test` process) writes the
+ * same file. `./isolateTmpdir.ts` — imported FIRST, before the modules
+ * under test compute their path — gives this process a private temp
+ * root, so neither suite can clobber the other and a developer's real
+ * radar cache is never touched.
  *
  * Run via `npm run test:unit`.
  */
+// Must stay the FIRST import: redirects os.tmpdir() before patternCache loads.
+import { TEST_TMP, restoreTmpdir } from './isolateTmpdir.ts'
 import { describe, it, before, after, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { promises as fs } from 'node:fs'
-import * as os from 'node:os'
 import * as path from 'node:path'
 import { startBatch, stopBatch, getBatchStatus, type BatchStarSpec } from '../batchClassifier.ts'
 import { snapshotCache, setEntry } from '../patternCache.ts'
 
-const CACHE_FILE = path.join(os.tmpdir(), 'stellar-cache', 'pattern-cache.json')
+const CACHE_FILE = path.join(TEST_TMP, 'stellar-cache', 'pattern-cache.json')
 const realFetch = globalThis.fetch
 const realConsoleError = console.error
 const realConsoleLog = console.log
-let saved: string | null = null
 
 /** @description Star ids requested by the stubbed fetch, in order. */
 let requested: string[] = []
@@ -125,17 +129,15 @@ async function cacheFor(ns: string): Promise<Record<string, { pattern: string }>
   return Object.fromEntries(Object.entries(all).filter(([id]) => id.startsWith(`KIC-${ns}-`)))
 }
 
-before(async () => {
-  try { saved = await fs.readFile(CACHE_FILE, 'utf8') } catch { saved = null }
+before(() => {
   console.error = () => {}
   console.log = () => {}
 })
-after(async () => {
+after(() => {
   globalThis.fetch = realFetch
   console.error = realConsoleError
   console.log = realConsoleLog
-  if (saved === null) await fs.rm(CACHE_FILE, { force: true })
-  else await fs.writeFile(CACHE_FILE, saved, 'utf8')
+  restoreTmpdir()
 })
 beforeEach(async () => {
   await fs.rm(CACHE_FILE, { force: true })
