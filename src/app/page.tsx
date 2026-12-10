@@ -5,8 +5,10 @@ import {
   fetchHipparcosCatalog,
   fetchKOICatalog,
   fetchTOICatalog,
+  fetchK2Catalog,
   mergeKoiIntoHipparcos,
   mergeToiIntoCatalog,
+  mergeK2IntoCatalog,
   CatalogStar,
 } from '@/lib/starCatalog'
 import HUD from '@/components/HUD'
@@ -29,26 +31,30 @@ type LoadState = 'pending' | 'ready' | 'degraded' | 'failed'
  * stars + KOI Kepler anomalies + TOI TESS anomalies). Each has its own
  * load status so the loading screen can show their independent
  * progress; the sky renders once Hipparcos is ready, and the merged
- * KOI + TOI overlay slots in when both mission catalogs arrive (or
- * either is skipped silently if it failed — Hipparcos alone is still
+ * KOI + TOI + K2 overlay slots in when the mission catalogs arrive (any
+ * of them skipped silently if it failed — Hipparcos alone is still
  * usable).
  *
- * Merge order matters: KOI is applied first, then TOI on top. Stars
- * that appear in both mission catalogs end up tagged as `'TESS'`
- * because the TOI merge runs last (overwrites the source tag). This
- * is a tiny minority of stars (Kepler/TESS overlap is small relative
- * to per-mission catalog size) and is documented in
- * `mergeToiIntoCatalog`.
+ * Merge order matters: KOI first, then TOI, then K2 (issue #35 phase
+ * 3). A star present in several mission catalogs ends up tagged by
+ * whichever merge ran LAST, so dual-mission stars read 'TESS' over
+ * 'Kepler' and 'K2' over both. Each overlap is a tiny minority — Kepler
+ * watched Cygnus, K2 the ecliptic, so KOI/K2 overlap is essentially nil
+ * — and the trade-off is documented in `mergeToiIntoCatalog` /
+ * `mergeK2IntoCatalog`.
  */
 export default function Home() {
   const [stars, setStars] = useState<CatalogStar[]>([])
   const [hipparcosState, setHipparcosState] = useState<LoadState>('pending')
   const [koiState, setKoiState] = useState<LoadState>('pending')
   const [toiState, setToiState] = useState<LoadState>('pending')
+  const [k2State, setK2State] = useState<LoadState>('pending')
   const setKoiCount = useStore(s => s.setKoiCount)
   const setKoiError = useStore(s => s.setKoiError)
   const setToiCount = useStore(s => s.setToiCount)
   const setToiError = useStore(s => s.setToiError)
+  const setK2Count = useStore(s => s.setK2Count)
+  const setK2Error = useStore(s => s.setK2Error)
   const setAnomalyStars = useStore(s => s.setAnomalyStars)
   const setCatalogStatus = useStore(s => s.setCatalogStatus)
   const hydratePersistedSets = useStore(s => s.hydratePersistedSets)
@@ -90,6 +96,7 @@ export default function Home() {
     const hipparcosPromise = fetchHipparcosCatalog()
     const koiPromise = fetchKOICatalog()
     const toiPromise = fetchTOICatalog()
+    const k2Promise = fetchK2Catalog()
 
     hipparcosPromise.then(
       catalog => {
@@ -104,14 +111,14 @@ export default function Home() {
       () => { if (!cancelled) setHipparcosState('failed') },
     )
 
-    // We wait for all three before merging so the source-tag ordering is
-    // deterministic (KOI merge first, TOI second; a star in both ends
-    // up tagged TESS). This delays the moment KOI markers appear, but
-    // both catalogs share the same disk-cache TTL so they typically
-    // complete within milliseconds of each other after the first cold
-    // load.
-    Promise.all([hipparcosPromise, koiPromise, toiPromise]).then(
-      ([hipparcos, koi, toi]) => {
+    // We wait for all four before merging so the source-tag ordering is
+    // deterministic (KOI merge first, TOI second, K2 third; a star in
+    // several ends up tagged by the last one). This delays the moment
+    // mission markers appear, but the catalogs are disk-cached so they
+    // typically complete within milliseconds of each other after the
+    // first cold load.
+    Promise.all([hipparcosPromise, koiPromise, toiPromise, k2Promise]).then(
+      ([hipparcos, koi, toi, k2]) => {
         if (cancelled) return
 
         // KOI status reporting + merge
@@ -143,12 +150,26 @@ export default function Home() {
         }
         setToiCount(toiCount)
 
+        // K2 status reporting + merge (on top of KOI + TOI)
+        let k2Count = 0
+        if (k2.source === 'unavailable') {
+          setK2State('failed')
+          setK2Error(k2.error ?? 'K2 catalog unavailable')
+        } else {
+          const k2Merge = mergeK2IntoCatalog(working, k2.rows)
+          working = k2Merge.stars
+          k2Count = k2Merge.k2Count
+          setK2State('ready')
+          setK2Error(null)
+        }
+        setK2Count(k2Count)
+
         setStars(working)
 
         // Anomaly subset for HUD nav. Pre-sorted desc by score; excludes
         // anomalyScore === 0 (unscored PCs etc) so nav cycling stays
-        // meaningful. Combined Kepler + TESS — nav buttons work across
-        // both missions.
+        // meaningful. Combined Kepler + TESS + K2 — nav buttons work
+        // across all three missions.
         const anomaliesSorted = working
           .filter(s => s.hasAnomaly && s.anomalyScore > 0)
           .sort((a, b) => b.anomalyScore - a.anomalyScore)
@@ -158,15 +179,23 @@ export default function Home() {
         if (cancelled) return
         setKoiState('failed')
         setToiState('failed')
+        setK2State('failed')
         setKoiCount(0)
         setToiCount(0)
+        setK2Count(0)
         setKoiError('catalog fetch threw')
         setToiError('catalog fetch threw')
+        setK2Error('catalog fetch threw')
       },
     )
 
     return () => { cancelled = true }
-  }, [setKoiCount, setKoiError, setToiCount, setToiError, setAnomalyStars, setCatalogStatus])
+  }, [
+    setKoiCount, setKoiError,
+    setToiCount, setToiError,
+    setK2Count, setK2Error,
+    setAnomalyStars, setCatalogStatus,
+  ])
 
   // Show the loader until Hipparcos is at least resolved. KOI/TOI can
   // continue loading in the background; the sky renders with just
@@ -189,6 +218,7 @@ export default function Home() {
         <LoaderLine label="LOADING STAR CATALOG" state={hipparcosState} />
         <LoaderLine label="LOADING KEPLER ANOMALY CATALOG" state={koiState} />
         <LoaderLine label="LOADING TESS ANOMALY CATALOG" state={toiState} />
+        <LoaderLine label="LOADING K2 ANOMALY CATALOG" state={k2State} />
       </div>
     )
   }

@@ -9,6 +9,11 @@ Interactive sky explorer built with real astronomical data. The user navigates f
 - Zustand (global state)
 - Axios
 
+**Next.js API questions: read the version-matched docs in
+`node_modules/next/dist/docs/`, not memory.** This repo pins an exact
+Next version (currently 16.5.1) and Next 16 changed enough that
+recalled API details are often wrong for the installed copy.
+
 ## How to run
 ```bash
 npm run dev    # localhost:3000
@@ -37,6 +42,7 @@ src/
       centroid/[id]/route.ts         # On-demand Kepler TPF difference-image centroid vetting
       koi/route.ts                   # Proxies NASA Exoplanet Archive KOI cumulative table
       toi/route.ts                   # Proxies NASA Exoplanet Archive TOI catalog (TESS)
+      k2/route.ts                    # Proxies NASA Exoplanet Archive k2pandc candidates (K2)
       pattern-cache/route.ts         # GET/POST sky-radar precomputed pattern cache
       batch-classify/route.ts        # POST start / stop the batch classifier
       batch-classify/status/route.ts # GET live progress of the batch job
@@ -91,7 +97,7 @@ packages/
                           # package.json (tsup build → ESM+CJS+d.ts, own
                           # npm install). NOT published to npm yet.
 scripts/
-    external-health.mjs   # npm run test:external-health — live probe of the 10 external contracts
+    external-health.mjs   # npm run test:external-health — live probe of the 11 external contracts
     capture-simbad-fixtures.mjs # Refreezes the 4 SIMBAD identity fixtures (live network)
 docs/
     KNOWLEDGE_BASE.md     # Permanent record of confirmed findings + design decisions
@@ -148,7 +154,7 @@ For type aliases and interfaces, a single `@description` block is enough; docume
   `PointsMaterial` ignored the per-vertex size buffer and drew every
   star the same size. `uDepthScale` uniform carries the FOV depth-feel.
 - Real star colors based on B-V index (blue=hot, red=cool)
-- 11 hardcoded known anomalies as seeds (Tabby's Star, KIC 6543674, KIC 4150804, KIC 11610797, EPIC 201637175, KIC 11852982, KIC 3542116, KIC 8548587, KIC 5955033, KIC 12557548 disintegrating-planet candidate, KIC 10195478) + ~6,000 unique KOI stars loaded from the NASA Exoplanet Archive
+- 11 hardcoded known anomalies as seeds (Tabby's Star, KIC 6543674, KIC 4150804, KIC 11610797, EPIC 201637175, KIC 11852982, KIC 3542116, KIC 8548587, KIC 5955033, KIC 12557548 disintegrating-planet candidate, KIC 10195478) + ~6,000 unique KOI stars, ~5,900 unique TOI stars and ~1,308 unique K2 candidate hosts loaded from the NASA Exoplanet Archive
 - Hover-proximity labels over anomalies (one at a time, closest to cursor)
 - HUD with RA/Dec coordinates, crosshair, sky minimap, per-mission anomaly counter card (KEPLER + TESS rows, red and cyan accents matching the marker themes), nav buttons: "GO TO NEAREST ANOMALY" (angular nearest via dot product, scans the merged catalog) and "NEXT ANOMALY ▸" (cycles by score desc through anomalies currently in the viewport; shows "N IN VIEW", flashes "NO ANOMALIES IN VIEW" when empty)
 - Quadrant exploration system: 6×6 grid (A1–F6) over the Kepler field with per-quadrant anomaly / visited / flagged counts in a HUD overlay (visible at FOV < 45°), click a quadrant to fly there
@@ -337,13 +343,18 @@ For type aliases and interfaces, a single `@description` block is enough; docume
 
 ### Next features 🚀
 - More Kepler/K2/TESS anomaly seeds beyond the current 11
-- **K2 support phases 2–4 (issue #35)**: phase 1 (EPIC ids → K2
-  mission PDC light curves) shipped 2026-12-08 — see `/api/lightcurve`
-  → "K2 support". Remaining: K2 in the position cone search (phase 2),
-  K2 catalog ingestion (phase 3), K2 centroid vetting (phase 4 —
+- **K2 support phase 4 (issue #35)**: phase 1 (EPIC ids → K2 mission
+  PDC light curves) shipped 2026-12-08 and phase 3 (K2 candidate
+  catalog ingestion) shipped 2026-12-10 — see `/api/lightcurve` → "K2
+  support" and `/api/k2`. **Phase 2 (K2 in the position cone search)
+  was SKIPPED on purpose**: since issue #37 the cone search is a
+  last-resort path reached only when a star has no mission id and
+  SIMBAD can't resolve one, and the densest ObsCore regions never
+  answered within 240 s anyway, so adding a third collection to it
+  buys almost nothing. Remaining: phase 4, K2 centroid vetting —
   recommended AGAINST: K2's ~6 h roll drift moves stars across
   pixels, breaking the in- vs out-of-transit difference-image
-  assumption).
+  assumption.
 - **Celestial orientation phase 2 — minimap boundary overlay**: faint
   constellation boundary polylines on the existing sky Minimap. Phase
   1 (labels + visibility, see "What works") shipped 2026-07-09; the
@@ -425,7 +436,7 @@ KOI/TOI/stars routes import their TAP/VizieR URLs from here; the
 identity route imports `simbadIdsQueryUrl` from here.
 
 ### External-dependency health check (`npm run test:external-health`)
-Live-network probe of the 10 external contracts, using the exact
+Live-network probe of the 11 external contracts, using the exact
 `externalEndpoints.ts` constants. NOT part of `npm test` (which stays
 offline/fast). Each check verifies the CONTRACT, not just reachability:
 Hipparcos required columns present; KOI schema; TOI `tid` column
@@ -446,7 +457,13 @@ curve** (#10, issue #35) — the K2 ObsCore listing for
 `K2_HEALTH_PROBE_TARGET` (`ktwo201637175` = K2-22) must yield a
 mission PDC file through the production filter, its `mast:K2/` URI
 must resolve to the Download API, and the file must download and
-parse with `TIME`/`PDCSAP_FLUX`/`SAP_QUALITY`. Exit 0 =
+parse with `TIME`/`PDCSAP_FLUX`/`SAP_QUALITY`; and the **k2pandc
+candidate table** (#11, issue #35 phase 3) — the columns `/api/k2`
+parses by name (`epic_hostname`, `disposition`, `default_flag`,
+`pl_trandep`, `pl_ratror`) must all be present, AND any populated
+`pl_trandep` must stay ≤ 100, re-asserting the measured PERCENT unit
+(a silent switch to ppm throws nowhere — it would just saturate every
+K2 depth score). Exit 0 =
 all healthy, 1 = any failure. Designed
 to catch the class of silent contract change (VizieR column rename,
 endpoint move) that degraded the app to a fallback undetected. It
@@ -565,6 +582,110 @@ New TOI sky entries inherit `magnitude` from `st_tmag` when available
 (TESS magnitudes 6–13, brighter than Kepler PDC's 11–17) with a fallback
 of 11 when missing. `colorIndex` defaults to 0.65 (solar-yellow) since
 TAP doesn't return photometric color.
+
+### `/api/k2`
+- Proxies the NASA Exoplanet Archive's **`k2pandc`** (K2 Planets and
+  Candidates) table via TAP (issue #35 phase 3). Selects
+  `epic_hostname, epic_candname, disposition, default_flag, pl_orbper,
+  pl_trandep, pl_trandur, pl_ratror, sy_kepmag, ra, dec` — the column
+  list lives in `K2_TAP_COLUMNS` (`externalEndpoints.ts`) and is shared
+  by the production URL, health check #11, and the fixture capture
+  script, so a frozen fixture can't drift from what production requests.
+- **`default_flag=1` is part of the QUERY, not the parser.** It selects
+  the archive's preferred parameter set = exactly one row per planet.
+  Without it the table returns one row per published reference and every
+  multi-paper host multiplies.
+- Dispositions kept: `CONFIRMED` + `CANDIDATE` (filtered in the parse
+  step, mirroring `/api/toi`, so frozen fixtures can carry excluded rows
+  and exercise the filter). Dropped: `FALSE POSITIVE`, `REFUTED`. The
+  column is plain **`disposition`** — not KOI's `koi_disposition`, not
+  TOI's `tfopwg_disp`.
+- **Host → EPIC id**: parsed out of `epic_hostname` ("EPIC 211390903")
+  by `/EPIC\s*(\d{9})\b/`, stamped `EPIC{digits}` — which is exactly the
+  id form `identifyMastTarget` routes to the K2 light-curve path, so a
+  catalog star reaches phase 1 with `resolvedVia: 'mission-id'` and no
+  new plumbing. `epic_candname` ("EPIC 211390903.01") becomes the
+  display name.
+- **Nine digits are required, and 3 rows are deliberately dropped**
+  (measured live 2026-12-10, logged not silent): two carry 8-digit K2
+  engineering-campaign ids (`EPIC 60021410` = HIP 116454,
+  `EPIC 60017806` = WASP-28) and one microlensing event has a null
+  hostname. An 8-digit EPIC has no `ktwo<9-digit>-cNN_llc.fits`
+  product, so admitting it would create a star that can only ever
+  answer NOT OBSERVED.
+- **`pl_trandep` here is in PERCENT, not ppm** — unlike the
+  identically-named `toi` column. Measured: over the 689 rows carrying
+  both depth and `pl_ratror`, `pl_trandep / pl_ratror**2` clusters at
+  ~100 for 604 of them, with no row near 1 (fraction) or 1e6 (ppm), and
+  nothing above 100 anywhere in the table. The route passes the raw
+  percent through (transport only); the conversion lives with the score
+  (`K2_TRANDEP_PERCENT_TO_PPM` in `starCatalog.ts`). Health check #11
+  re-asserts the unit, because a silent switch to ppm would throw
+  nowhere — it would just saturate every K2 depth term.
+- Same response envelope and stale-while-revalidate disk-cache pattern
+  as `/api/koi` / `/api/toi` (shared `lib/catalogCache.ts`; separate
+  file at `<os.tmpdir()>/stellar-cache/k2-catalog.json`), **TTL = 7
+  days** — matching KOI rather than TOI's 24 h, because K2 stopped
+  observing in 2018 and `k2pandc` is a closed historical table.
+- Live, measured 2026-12-10: **1,556 rows** (581 CONFIRMED + 975
+  CANDIDATE) → 1,553 after the EPIC-id filter → **1,308 unique EPIC
+  hosts** after dedup. 168 hosts carry more than one candidate
+  (EPIC 246199087 hosts 7). Fill rates: `pl_trandep` 825/1,556 = 53.0%
+  (plus 731 more storing a fill-value exact `0.0`), `pl_ratror`
+  1,348/1,556 = 86.6%, neither = 0.
+
+### K2 catalog merge (`fetchK2Catalog` + `mergeK2IntoCatalog`)
+Same algorithm as the KOI and TOI merges: dedupe by EPIC host id
+(highest-scoring candidate wins), then id-match → position-match within
+`K2_HIPPARCOS_MATCH_DEG = 0.01°` → new entry. Runs AFTER both other
+merges in `page.tsx`, so a star in several mission catalogs ends up
+tagged `'K2'` (same documented last-writer-wins trade-off as
+`mergeToiIntoCatalog`; Kepler watched Cygnus and K2 the ecliptic, so
+KOI/K2 overlap is essentially nil).
+
+**Score** — the TOI formula's structure, so scores stay comparable
+across missions:
+
+```
+scoreFromK2(k2) = min(depth_ppm / 20000, 0.3) + (CONFIRMED ? 0.2 : 0)
+```
+
+clamped to [0, 1]. The only K2-specific part is where `depth_ppm` comes
+from (`k2DepthPpm`, a documented three-step ladder):
+1. `pl_trandep > 0` → `× 10,000` (percent → ppm).
+2. else `pl_ratror > 0` → `× 1e6` (radius ratio squared is the
+   first-order fractional depth).
+3. else **no depth term at all** — not a 0-depth measurement.
+
+**A stored `pl_trandep` of exactly `0.0` counts as MISSING** and falls
+through to `pl_ratror`: 731 of 1,556 rows carry an unfilled fill value
+there. Same trap as the K2 zero-flux guard in the light-curve pipeline
+(#35 D3) — a stored 0.0 is not data. Returning `null` rather than 0 for
+an unknown depth keeps "unknown" and "measured tiny" distinguishable.
+
+Measured over the live catalog (1,308 deduped hosts): score **min
+0.0000 / median 0.2101 / max 0.5000** (mean 0.1779); depth source
+**737 `pl_trandep`, 529 `pl_ratror`, 42 none**; bands 592 normal / 662
+NOTABLE / 54 INTERESTING. Max is 0.5 because the depth term caps at 0.3
+and the only other term is the 0.2 confirmation bonus.
+
+**The K2-22 seed rule is load-bearing.** `KNOWN_ANOMALIES` carries
+`EPIC201637175` with a curated `anomalyScore: 0.58` and name
+"EPIC 201637175". The merge matches it BY ID (never a second sky point),
+and the id branch only ever RAISES the score and never rewrites the
+name — so the curated 0.58 survives against the computed 0.267 (a
+CONFIRMED planet whose `pl_trandep` is null → 1,340 ppm via
+`pl_ratror` 0.0366). Pinned in `k2Merge.unit.test.ts`.
+
+New K2 sky entries take `magnitude` from `sy_kepmag` (fallback 12) and
+`colorIndex` 0.65 (solar-yellow), since TAP returns no color.
+
+**UI**: a violet **K2** row in the HUD counter card (`#a855f7`), a
+violet `K2_THEME` in StarField's anomaly markers (chosen to stay
+separable from Kepler red/orange, TESS cyan, the white flagged ring,
+the `#4cc9f0` reticle and the sky-radar tints that draw on top), a K2
+line in the initial loader, and K2 mentions in the Tutorial's dataset
+and counter slides.
 
 ### `/api/lightcurve/[id]`
 Serves Kepler, K2 and TESS PDC light curves via one route. Mission-id
@@ -712,7 +833,7 @@ mission photometry for EPIC ids:
   StarField marker themes and the centroid route are UNCHANGED
   (centroid stays Kepler | TESS).
 - **Limits (deliberately out of scope)**: no K2 in the cone search
-  (phase 2), no K2 catalog ingestion (phase 3), no K2 centroid
+  (phase 2 — skipped, see "Next features"), no K2 centroid
   vetting, no engine change, no `CLASSIFIER_VERSION` bump. Ultra-short
   periods below the BLS 0.5 d floor alias (K2-22's 0.381 d planet
   reads BLS 0.7626 d, not confident — #38; the K2-22 regression
@@ -987,8 +1108,8 @@ step. The steps mirror what the API route is actually doing (TAP query,
 quarter download, FITS parse, anomaly detection) but are time-driven
 rather than event-driven — we don't have SSE from the server.
 
-### Anomaly counter semantics (three distinct counts)
-There are THREE different "anomaly counts" in this codebase; don't
+### Anomaly counter semantics (four distinct counts)
+There are FOUR different "anomaly counts" in this codebase; don't
 confuse them:
 
 1. **`koiCount`** (store, set by `page.tsx` after KOI merge): unique
@@ -1001,14 +1122,20 @@ confuse them:
    Drives the **TESS** row in the same card; cyan accent (matching
    the TESS marker theme). Same "CATALOG UNAVAILABLE" treatment on
    fetch failure.
-3. **`anomalies.length`** (store, set in `selectStar` after a
+3. **`k2Count`** (store, set by `page.tsx` after the K2 merge): unique
+   K2 candidate HOST stars from the `k2pandc` table (issue #35 phase
+   3). Drives the **K2** row in the same card; violet accent
+   (`#a855f7`, matching the K2 marker theme). Same "CATALOG
+   UNAVAILABLE" treatment on fetch failure. ~1,308 hosts — the
+   smallest of the three mission catalogs.
+4. **`anomalies.length`** (store, set in `selectStar` after a
    light-curve fetch): per-star detected-dip count for the
    currently-selected star. Drives the header status color/label
    (`ANOMALY DETECTED` / `EXPLORING`) — describes what's in the data
    the user is currently looking at.
 
-All three are valid. The first two answer "how big is each mission's
-catalog?", the third answers "is there something interesting in this
+All four are valid. The first three answer "how big is each mission's
+catalog?", the fourth answers "is there something interesting in this
 specific star's light curve?". HUD's `MissionCount` helper renders
 the per-mission rows.
 
@@ -1813,6 +1940,7 @@ BEFORE and AFTER touching the listed area:**
 | `simbadIds` / `catalogMembership` / `/api/identity` / `identityClient` | `npm run test:unit` + `npm run test:routes` (frozen SIMBAD fixtures live in `src/lib/__tests__/fixtures/simbad/`) |
 | `AlsoKnownAs` panel block / identity store slot / `StarSearch` alias ranking | `npm run test:unit` (+ `test:e2e` if the selection flow changed) |
 | `StarSearch` ask-SIMBAD flow / `catalogMembership` outcomes | `npm run test:unit` + `npm run test:e2e` (`ask-simbad.spec.ts` — it also guards the never-query-on-keystroke rate posture) |
+| `/api/k2` / `fetchK2Catalog` / `mergeK2IntoCatalog` / `scoreFromK2` / `k2DepthPpm` | `npm run test:unit` + `npm run test:routes` + `npm run test:e2e` (`k2Merge.unit.test.ts`, the K2 suites in `missionCatalogRoutes.route.test.ts`, `k2-catalog.spec.ts`; frozen `k2pandc` fixtures in `src/lib/__tests__/fixtures/k2/`) |
 | `StarField` selection paths / CameraSync / disambiguation popover / HUD panels | `npm run test:e2e` |
 | anything else | `npx tsc --noEmit` + verify in the browser, as always |
 
@@ -1882,6 +2010,18 @@ hand:
   2.9-day C1 gap, and an EPIC no-coverage answer that names K2 only. `/api/lightcurve/EPIC201637175` is served from
   the engine's frozen K2-22 fixture (selection-race pattern) and
   `/api/identity/*` is stubbed as a SIMBAD miss (no CDS traffic).
+- `k2-catalog.spec.ts` — issue #35 phase 3, the complement to the
+  spec above: a K2 star that exists ONLY because the `k2pandc`
+  ingestion ran (EPIC 210965800, not a seed) is searchable, opens the
+  panel, and reaches the phase-1 light-curve path (request goes to
+  `/api/lightcurve/EPIC210965800`, no `onDemand=1`). Also pins the
+  browser-side host dedup: the frozen fixture carries SIX candidates
+  on that one host and the dropdown must show exactly ONE row, with
+  the CONFIRMED `.01` surviving. A seed-only test would pass with the
+  whole ingestion broken, which is why this one uses a catalog-only
+  host. `/api/k2` is served from the frozen TAP fixture, `/api/koi`
+  and `/api/toi` are stubbed EMPTY (so K2 is the only mission in
+  play), and `/api/identity/*` is a SIMBAD miss.
 Full E2E run ≈ 3–5 min warm; first-ever run adds the chromium
 download and cold catalog fetches.
 
@@ -2226,7 +2366,7 @@ Source of truth: `KNOWN_ANOMALIES` in `src/lib/starCatalog.ts`. Keep this table 
 | KIC6543674 | KIC 6543674 | 291.12 | 41.88 | 12.3 | 0.71 | 0.67 |  |
 | KIC4150804 | KIC 4150804 | 288.55 | 39.42 | 13.1 | 0.58 | 0.72 |  |
 | KIC11610797 | KIC 11610797 | 298.77 | 49.21 | 12.8 | 0.81 | 0.61 |  |
-| EPIC201637175 | EPIC 201637175 | 174.32 | -4.67 | 12.1 | 0.55 | 0.58 |  |
+| EPIC201637175 | EPIC 201637175 | 169.4827 | 2.6190 | 12.1 | 0.55 | 0.58 | K2-22; disintegrating-planet candidate |
 | KIC11852982 | KIC 11852982 | 294.87 | 47.48 | 12.4 | 0.71 | 0.63 |  |
 | KIC3542116 | KIC 3542116 | 284.22 | 38.71 | 13.1 | 0.58 | 0.61 |  |
 | KIC8548587 | KIC 8548587 | 296.34 | 44.82 | 11.9 | 0.82 | 0.59 |  |

@@ -603,6 +603,24 @@ const TESS_THEME: AnomalyTheme = {
 }
 
 /**
+ * @description K2 palette (issue #35 phase 3): violet. Chosen to stay
+ * separable from every colour already on the sky — Kepler's red/orange,
+ * TESS's cyan/teal, the flagged ring's white, the selection reticle's
+ * `#4cc9f0`, and the sky-radar tints (`#ff2ea6` magenta, `#4ade80`
+ * green, `#facc15` yellow), which draw ON TOP of these cores.
+ *
+ * K2 and Kepler markers never share a sky region anyway (Cygnus vs the
+ * ecliptic), but K2 and TESS do, so the cyan/violet contrast is the one
+ * that actually has to carry.
+ */
+const K2_THEME: AnomalyTheme = {
+  overview: new THREE.Color('#c9a7ff'),  // pale violet (overview dot)
+  core: new THREE.Color('#a855f7'),      // saturated violet (detail core)
+  midHex: '#8b5cf6',                     // indigo-violet mid ring
+  outerHex: '#a855f7',                   // violet outer ring
+}
+
+/**
  * @description Returns the "detail mode amount" — 0.0 at FOV ≥
  * ANOMALY_TIER_HIGH_FOV (full overview), 1.0 at FOV ≤
  * ANOMALY_TIER_LOW_FOV (full detail), linearly interpolated in
@@ -839,16 +857,26 @@ function AnomalyMarkers({ stars, sprite }: { stars: CatalogStar[]; sprite: THREE
     const kepVisited: CatalogStar[] = []
     const tesUnvisited: CatalogStar[] = []
     const tesVisited: CatalogStar[] = []
+    const k2Unvisited: CatalogStar[] = []
+    const k2Visited: CatalogStar[] = []
     const flaggedAll: CatalogStar[] = []
     for (const s of stars) {
       if (!s.hasAnomaly) continue
-      const isTess = s.source === 'TESS'
       const isVisited = visitedIds.has(s.id)
-      if (isTess) (isVisited ? tesVisited : tesUnvisited).push(s)
+      // Anything not explicitly TESS or K2 falls to the Kepler theme —
+      // including `undefined` and 'Hipparcos', since most legacy seeds
+      // ARE historically Kepler targets.
+      if (s.source === 'TESS') (isVisited ? tesVisited : tesUnvisited).push(s)
+      else if (s.source === 'K2') (isVisited ? k2Visited : k2Unvisited).push(s)
       else (isVisited ? kepVisited : kepUnvisited).push(s)
       if (flaggedIds.has(s.id)) flaggedAll.push(s)
     }
-    return { kepUnvisited, kepVisited, tesUnvisited, tesVisited, flaggedAll }
+    return {
+      kepUnvisited, kepVisited,
+      tesUnvisited, tesVisited,
+      k2Unvisited, k2Visited,
+      flaggedAll,
+    }
   }, [stars, visitedIds, flaggedIds])
 
   return (
@@ -857,6 +885,8 @@ function AnomalyMarkers({ stars, sprite }: { stars: CatalogStar[]; sprite: THREE
       <ThemedAnomalyMarkers anomalies={partitioned.kepVisited} theme={KEPLER_THEME} sprite={sprite} dimFactor={VISITED_DIM_FACTOR} />
       <ThemedAnomalyMarkers anomalies={partitioned.tesUnvisited} theme={TESS_THEME} sprite={sprite} />
       <ThemedAnomalyMarkers anomalies={partitioned.tesVisited} theme={TESS_THEME} sprite={sprite} dimFactor={VISITED_DIM_FACTOR} />
+      <ThemedAnomalyMarkers anomalies={partitioned.k2Unvisited} theme={K2_THEME} sprite={sprite} />
+      <ThemedAnomalyMarkers anomalies={partitioned.k2Visited} theme={K2_THEME} sprite={sprite} dimFactor={VISITED_DIM_FACTOR} />
       <FlaggedRingMarkers anomalies={partitioned.flaggedAll} sprite={sprite} />
     </>
   )

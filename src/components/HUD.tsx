@@ -216,6 +216,8 @@ export default function HUD() {
     koiError,
     toiCount,
     toiError,
+    k2Count,
+    k2Error,
     anomalyStars,
     zoom,
     nextAnomalyCursor,
@@ -483,7 +485,7 @@ export default function HUD() {
         )}
         {/* Issue #39: a sky that is not the real catalog is never silent. */}
         {catalogStatus !== null && catalogStatus !== 'real' && (
-          <CatalogStatusNotice status={catalogStatus} hasMissionCandidates={koiCount + toiCount > 0} />
+          <CatalogStatusNotice status={catalogStatus} hasMissionCandidates={koiCount + toiCount + k2Count > 0} />
         )}
       </div>
 
@@ -554,8 +556,8 @@ export default function HUD() {
 
             The "OBJECTS OF INTEREST" heading exists because the bare
             numbers read as ambiguous: they are UNIQUE CANDIDATE HOST
-            STARS from NASA's KOI/TOI catalogs (confirmed + candidate
-            dispositions, deduped per host), NOT the count of stars
+            STARS from NASA's KOI/TOI/k2pandc catalogs (confirmed +
+            candidate dispositions, deduped per host), NOT the count of stars
             rendered in the sky, and NOT including the 11 hand-picked
             KNOWN_ANOMALIES seeds. The full clarification rides on the
             heading's native `title` tooltip — the same lightweight
@@ -566,7 +568,7 @@ export default function HUD() {
           style={{
             background: 'rgba(0,0,0,0.7)',
             border:
-              koiError && toiError
+              koiError && toiError && k2Error
                 ? '1px solid rgba(244,162,97,0.4)'
                 : '1px solid rgba(255,77,109,0.4)',
             borderRadius: 8,
@@ -578,9 +580,9 @@ export default function HUD() {
         >
           <div
             title={
-              'Unique candidate host stars from NASA’s Kepler (KOI) and TESS (TOI) catalogs — ' +
-              'confirmed and candidate dispositions only, counted once per host star even when a ' +
-              'star hosts several candidates.\n\n' +
+              'Unique candidate host stars from NASA’s Kepler (KOI), TESS (TOI) and K2 (k2pandc) ' +
+              'catalogs — confirmed and candidate dispositions only, counted once per host star ' +
+              'even when a star hosts several candidates.\n\n' +
               'This is NOT the number of stars rendered in the sky (the background catalog is ' +
               '~118,000 Hipparcos stars), and it does not include the 11 hand-picked known-anomaly ' +
               'seeds such as Tabby’s Star.'
@@ -616,6 +618,7 @@ export default function HUD() {
           </div>
           <MissionCount label="KEPLER" count={koiCount} error={koiError} accent="#ff4d6d" />
           <MissionCount label="TESS" count={toiCount} error={toiError} accent="#00e5ff" />
+          <MissionCount label="K2" count={k2Count} error={k2Error} accent="#a855f7" />
         </div>
 
         <RadarLegend patterns={classifiedPatterns} fov={zoom} />
