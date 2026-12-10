@@ -1,0 +1,86 @@
+{
+ "capturedAt": "2026-12-10T17:54:17.091Z",
+ "mission": "K2",
+ "note": "1 CONFIRMED + 5 CANDIDATE, one host (highest score wins)",
+ "adql": "select epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec from k2pandc where default_flag=1 and epic_hostname='EPIC 210965800' order by epic_candname",
+ "rows": [
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.01",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 8.747818,
+   "pl_trandep": null,
+   "pl_trandur": null,
+   "pl_ratror": 0.036763,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  },
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.02",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 4.27681,
+   "pl_trandep": 0.0536,
+   "pl_trandur": 2.808,
+   "pl_ratror": 0.0222,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  },
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.03",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 13.16121,
+   "pl_trandep": 0.0731,
+   "pl_trandur": 4.056,
+   "pl_ratror": 0.0256,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  },
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.04",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 21.0858,
+   "pl_trandep": 0.0872,
+   "pl_trandur": 4.728,
+   "pl_ratror": 0.0289,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  },
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.05",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 30.2894,
+   "pl_trandep": 0.0549,
+   "pl_trandur": 5.256,
+   "pl_ratror": 0.0228,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  },
+  {
+   "epic_hostname": "EPIC 210965800",
+   "epic_candname": "EPIC 210965800.06",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 1.82876,
+   "pl_trandep": 0.0235,
+   "pl_trandur": 2.352,
+   "pl_ratror": 0.0143,
+   "sy_kepmag": 12.134,
+   "ra": 52.8888524,
+   "dec": 22.4348186
+  }
+ ]
+}

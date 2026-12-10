@@ -129,6 +129,14 @@ const SLIDES: Slide[] = [
           sky are TESS targets — NASA&apos;s successor mission, which
           scans the entire sky instead of one patch.
         </p>
+        <p style={P}>
+          <Em color="#a855f7">Violet markers</Em>{' '}along a broad band are{' '}
+          <Em>K2</Em>{' '}targets — Kepler&apos;s second life after two
+          reaction wheels failed. Unable to hold the original field, it
+          observed a series of ~80-day campaigns along the{' '}
+          <Em>ecliptic</Em>, so K2 candidates trace that path across the
+          sky rather than clustering in one patch.
+        </p>
       </>
     ),
   },
@@ -174,11 +182,12 @@ const SLIDES: Slide[] = [
     body: (
       <>
         <p style={P}>
-          The bottom-left card — <Em color="#ff4d6d">KEPLER 3,611</Em>{' '}/{' '}
-          <Em color="#00e5ff">TESS 5,918</Em>{' '}— counts{' '}
-          <Em>unique anomaly-candidate stars</Em>{' '}from NASA&apos;s KOI and
-          TOI catalogs (Kepler/TESS Objects of Interest, one count per
-          star even when a star hosts several candidates).
+          The bottom-left card — <Em color="#ff4d6d">KEPLER</Em>{' '}/{' '}
+          <Em color="#00e5ff">TESS</Em>{' '}/{' '}<Em color="#a855f7">K2</Em>{' '}—
+          counts <Em>unique anomaly-candidate stars</Em>{' '}from NASA&apos;s
+          KOI, TOI and K2 candidate catalogs (one count per star even when
+          a star hosts several candidates — K2 is the smallest of the
+          three, ~1,300 host stars).
         </p>
         <p style={P}>
           It is <Em color="#f4a261">not</Em>{' '}the number of stars on
@@ -187,11 +196,11 @@ const SLIDES: Slide[] = [
           worth investigating?&quot;, not &quot;how many stars exist here?&quot;.
         </p>
         <p style={P}>
-          Both catalogs are filtered to objects still considered{' '}
+          All three catalogs are filtered to objects still considered{' '}
           <Em>viable candidates</Em>. Entries the archives have since ruled
-          out — false positives, false alarms, eclipsing binaries — are
+          out — false positives, false alarms, refuted candidates — are
           excluded from the counters <Em>and from search</Em>. So a specific
-          KOI or TOI number you look up from an external source may simply
+          KOI, TOI or EPIC number you look up from an external source may simply
           not be here, and that absence is itself the archive&apos;s verdict,
           not a gap in the data.
         </p>

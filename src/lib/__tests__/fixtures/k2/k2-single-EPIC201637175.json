@@ -1,0 +1,21 @@
+{
+ "capturedAt": "2026-12-10T17:54:18.537Z",
+ "mission": "K2",
+ "note": "K2-22: single CONFIRMED, NULL pl_trandep -> pl_ratror fallback; also the curated seed",
+ "adql": "select epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec from k2pandc where default_flag=1 and epic_hostname='EPIC 201637175' order by epic_candname",
+ "rows": [
+  {
+   "epic_hostname": "EPIC 201637175",
+   "epic_candname": "EPIC 201637175.01",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 0.381073,
+   "pl_trandep": null,
+   "pl_trandur": null,
+   "pl_ratror": 0.0366,
+   "sy_kepmag": 14.928,
+   "ra": 169.4827046,
+   "dec": 2.6190363
+  }
+ ]
+}

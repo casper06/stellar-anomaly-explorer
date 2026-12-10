@@ -730,3 +730,260 @@ export function mergeToiIntoCatalog(
 
   return { stars: merged, toiCount: tois.length }
 }
+
+/**
+ * @description Shape of one row from `/api/k2` (issue #35 phase 3).
+ * Mirrors `ToiClientRow` but keeps K2's two depth sources distinct
+ * because they arrive in different units — see `scoreFromK2`.
+ */
+export interface K2ClientRow {
+  id: string
+  name: string
+  ra: number
+  dec: number
+  disposition: 'CONFIRMED' | 'CANDIDATE'
+  period: number
+  /** Transit depth in PERCENT, as `k2pandc.pl_trandep` reports it. */
+  depthPercent: number
+  /** Planet-to-star radius ratio (`pl_ratror`); 0 when absent. */
+  radiusRatio: number
+  duration: number
+  magnitude: number
+}
+
+interface K2ClientResponse {
+  source: 'real' | 'cached' | 'unavailable'
+  rows: K2ClientRow[]
+  fetchedAt: number
+  error?: string
+}
+
+/**
+ * @description Result of `fetchK2Catalog` (raw, deduped rows). Same
+ * shape as `KoiFetchResult` / `ToiFetchResult`.
+ */
+export interface K2FetchResult {
+  rows: K2ClientRow[]
+  source: 'real' | 'cached' | 'unavailable'
+  error?: string
+}
+
+/**
+ * @description Result of `mergeK2IntoCatalog`. Returns the merged
+ * catalog plus the unique K2 host count for the HUD counter.
+ */
+export interface K2MergeResult {
+  stars: CatalogStar[]
+  k2Count: number
+}
+
+/** @description Hipparcos↔K2 position match threshold; same as KOI's. */
+const K2_HIPPARCOS_MATCH_DEG = 0.01
+
+/**
+ * @description Converts `k2pandc.pl_trandep` (PERCENT) to ppm.
+ *
+ * This constant exists because the unit differs from the `toi` table's
+ * `pl_trandep`, which is already ppm — reusing TOI's formula without
+ * converting would under-read every K2 depth by 10,000x and collapse the
+ * depth term to ~0 for the whole catalog.
+ *
+ * Measured live 2026-12-10 over the 689 rows carrying BOTH `pl_trandep`
+ * and `pl_ratror`: the ratio `pl_trandep / pl_ratror**2` clusters at ~100
+ * for 604 of them (percent), with no row near 1 (fraction) or 1e6 (ppm),
+ * and no `pl_trandep` above 100 anywhere in the table. 1% = 10,000 ppm.
+ */
+const K2_TRANDEP_PERCENT_TO_PPM = 10_000
+
+/**
+ * @description Resolves a K2 row's transit depth in ppm, and reports
+ * WHICH source supplied it so callers can report the distribution.
+ *
+ * Priority (decided for phase 3):
+ *   1. `pl_trandep` when strictly positive — converted from percent.
+ *   2. `pl_ratror**2` when strictly positive — a radius ratio squared is
+ *      the first-order transit depth (a fraction), so x1e6 gives ppm.
+ *   3. Neither → no depth term at all (NOT a zero-depth measurement).
+ *
+ * A `pl_trandep` of exactly 0.0 counts as MISSING, not as a measured
+ * zero-depth transit: 731 of 1,556 rows carry exact zeros, which is an
+ * unfilled fill value. This is the same trap as the K2 zero-flux issue
+ * in the light-curve pipeline (#35 D3) — a stored 0.0 is not data.
+ * @param row One K2 row.
+ * @returns Depth in ppm plus its provenance (`null` ppm when unknown).
+ */
+export function k2DepthPpm(
+  row: Pick<K2ClientRow, 'depthPercent' | 'radiusRatio'>,
+): { ppm: number | null; source: 'trandep' | 'ratror' | 'none' } {
+  if (Number.isFinite(row.depthPercent) && row.depthPercent > 0) {
+    return { ppm: row.depthPercent * K2_TRANDEP_PERCENT_TO_PPM, source: 'trandep' }
+  }
+  if (Number.isFinite(row.radiusRatio) && row.radiusRatio > 0) {
+    return { ppm: row.radiusRatio ** 2 * 1e6, source: 'ratror' }
+  }
+  return { ppm: null, source: 'none' }
+}
+
+/**
+ * @description Scoring formula for K2 rows. Structurally identical to
+ * `scoreFromToi` so scores stay comparable across all three missions:
+ *
+ *     score = min(depth_ppm / 20000, 0.3) + (CONFIRMED ? 0.2 : 0)
+ *
+ * clamped to [0, 1]. The depth term saturates at 20,000 ppm (= 2%), and
+ * CONFIRMED earns the same 0.2 confirmation bonus CP/KP earn in TOI, so
+ * every CONFIRMED K2 planet reaches at least the NOTABLE band. CANDIDATE
+ * gets no bonus, matching TOI's PC.
+ *
+ * The only K2-specific part is where the depth comes from: `pl_trandep`
+ * (percent, converted) if present, else `pl_ratror**2`, else no depth
+ * term at all — see `k2DepthPpm`. Dropping the term rather than
+ * substituting 0 keeps "depth unknown" and "depth measured as tiny"
+ * distinguishable, which matters because 731 rows store a fill-value 0.0.
+ * @param k2 One K2 row.
+ * @returns anomalyScore in [0, 1], clamped.
+ */
+export function scoreFromK2(k2: K2ClientRow): number {
+  const { ppm } = k2DepthPpm(k2)
+  const depthBonus = ppm === null ? 0 : Math.min(ppm / 20000, 0.3)
+  const confirmedBonus = k2.disposition === 'CONFIRMED' ? 0.2 : 0
+  return Math.max(0, Math.min(1, depthBonus + confirmedBonus))
+}
+
+/**
+ * @description Fetches the K2 catalog from `/api/k2` and dedupes by EPIC
+ * host id, keeping the highest-scoring candidate per host (168 of the
+ * ~1,308 hosts carry more than one candidate; EPIC 246199087 hosts 7).
+ * Mirrors `fetchTOICatalog` exactly so the page can treat all three
+ * missions symmetrically.
+ * @returns Deduped K2 rows + source/error metadata.
+ */
+export async function fetchK2Catalog(): Promise<K2FetchResult> {
+  let k2Data: K2ClientResponse
+  try {
+    const res = await fetch('/api/k2')
+    if (!res.ok) throw new Error(`k2 route returned ${res.status}`)
+    k2Data = (await res.json()) as K2ClientResponse
+  } catch (e) {
+    return { rows: [], source: 'unavailable', error: (e as Error).message ?? 'K2 fetch failed' }
+  }
+
+  if (k2Data.source === 'unavailable' || k2Data.rows.length === 0) {
+    return { rows: [], source: 'unavailable', error: k2Data.error ?? 'K2 catalog unavailable' }
+  }
+
+  const k2ByHost = new Map<string, K2ClientRow>()
+  for (const row of k2Data.rows) {
+    const existing = k2ByHost.get(row.id)
+    if (!existing || scoreFromK2(row) > scoreFromK2(existing)) {
+      k2ByHost.set(row.id, row)
+    }
+  }
+  return { rows: [...k2ByHost.values()], source: k2Data.source }
+}
+
+/**
+ * @description Merges a deduped K2 catalog into the working star catalog
+ * (which may already contain Hipparcos entries plus merged KOIs and
+ * TOIs). Same three-branch algorithm as `mergeKoiIntoHipparcos` /
+ * `mergeToiIntoCatalog`: id match, then position match within
+ * `K2_HIPPARCOS_MATCH_DEG` via a sparse bucket grid, else a new entry.
+ *
+ * The seed rule is load-bearing here: the curated `KNOWN_ANOMALIES`
+ * entry `EPIC201637175` (K2-22) is matched BY ID, so it is never
+ * duplicated as a second sky point, and the id branch only ever raises
+ * `anomalyScore` and never rewrites `name`. K2-22's curated 0.58
+ * therefore survives (its computed score is 0.267: a CONFIRMED planet
+ * whose `pl_trandep` is null, giving 1,340 ppm via `pl_ratror` = 0.0366).
+ *
+ * Runs AFTER the KOI and TOI merges in `page.tsx`, so a star in several
+ * mission catalogs ends up tagged 'K2'. K2 pointed at the ecliptic and
+ * Kepler at Cygnus, so KOI/K2 overlap is essentially nil; TOI/K2 overlap
+ * is possible but small, and the last writer winning is the same
+ * accepted trade-off `mergeToiIntoCatalog` documents.
+ * @param catalog Working catalog (Hipparcos + KOI + TOI merged).
+ * @param k2s Deduped K2 rows.
+ * @returns Merged catalog + unique K2 host count.
+ */
+export function mergeK2IntoCatalog(
+  catalog: CatalogStar[],
+  k2s: K2ClientRow[],
+): K2MergeResult {
+  assertUniqueByHostStar(k2s, 'K2')
+  const bucketKey = (ra: number, dec: number) =>
+    `${Math.floor(ra / K2_HIPPARCOS_MATCH_DEG)}|${Math.floor(dec / K2_HIPPARCOS_MATCH_DEG)}`
+  const grid = new Map<string, CatalogStar[]>()
+  for (const s of catalog) {
+    const key = bucketKey(s.ra, s.dec)
+    const bucket = grid.get(key)
+    if (bucket) bucket.push(s)
+    else grid.set(key, [s])
+  }
+  const byId = new Map<string, CatalogStar>(catalog.map(s => [s.id, s]))
+
+  const merged: CatalogStar[] = [...catalog]
+  let addedAsNew = 0
+  let matchedExisting = 0
+
+  for (const k2 of k2s) {
+    const existingById = byId.get(k2.id)
+    if (existingById) {
+      existingById.hasAnomaly = true
+      existingById.source = 'K2'
+      existingById.quadrant = quadrantFor(existingById.ra, existingById.dec) ?? undefined
+      const k2Score = scoreFromK2(k2)
+      if (k2Score > existingById.anomalyScore) existingById.anomalyScore = k2Score
+      matchedExisting++
+      continue
+    }
+
+    let match: CatalogStar | null = null
+    const baseRa = Math.floor(k2.ra / K2_HIPPARCOS_MATCH_DEG)
+    const baseDec = Math.floor(k2.dec / K2_HIPPARCOS_MATCH_DEG)
+    let bestDist = K2_HIPPARCOS_MATCH_DEG
+    for (let dRa = -1; dRa <= 1; dRa++) {
+      for (let dDec = -1; dDec <= 1; dDec++) {
+        const bucket = grid.get(`${baseRa + dRa}|${baseDec + dDec}`)
+        if (!bucket) continue
+        for (const cand of bucket) {
+          const d = Math.hypot(cand.ra - k2.ra, cand.dec - k2.dec)
+          if (d < bestDist) { bestDist = d; match = cand }
+        }
+      }
+    }
+
+    if (match) {
+      match.hasAnomaly = true
+      match.source = 'K2'
+      match.quadrant = quadrantFor(match.ra, match.dec) ?? undefined
+      const k2Score = scoreFromK2(k2)
+      if (k2Score > match.anomalyScore) match.anomalyScore = k2Score
+      matchedExisting++
+    } else {
+      // New sky entry. Kepler magnitude (`sy_kepmag`) is reported when
+      // available; fall back to 12 (median K2 target brightness) when
+      // missing. ColorIndex unknown → 0.65 (solar-yellow), as KOI/TOI.
+      const newEntry: CatalogStar = {
+        id: k2.id,
+        name: k2.name,
+        ra: k2.ra,
+        dec: k2.dec,
+        magnitude: k2.magnitude > 0 ? k2.magnitude : 12,
+        colorIndex: 0.65,
+        hasAnomaly: true,
+        anomalyScore: scoreFromK2(k2),
+        source: 'K2',
+        quadrant: quadrantFor(k2.ra, k2.dec) ?? undefined,
+      }
+      merged.push(newEntry)
+      byId.set(k2.id, newEntry)
+      addedAsNew++
+    }
+  }
+
+  console.log(
+    `[k2-merge] ${k2s.length} unique K2 hosts · ${matchedExisting} matched existing entries · ${addedAsNew} added as new sky points`,
+  )
+
+  return { stars: merged, k2Count: k2s.length }
+}

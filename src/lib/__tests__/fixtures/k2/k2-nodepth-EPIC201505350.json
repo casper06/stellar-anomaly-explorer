@@ -1,0 +1,47 @@
+{
+ "capturedAt": "2026-12-10T17:54:21.794Z",
+ "mission": "K2",
+ "note": "K2-18: 3 CONFIRMED; two rows have NULL pl_trandep AND NULL pl_ratror (no-depth-term fallback)",
+ "adql": "select epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec from k2pandc where default_flag=1 and epic_hostname='EPIC 201505350' order by epic_candname",
+ "rows": [
+  {
+   "epic_hostname": "EPIC 201505350",
+   "epic_candname": "EPIC 201505350.01",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 11.906,
+   "pl_trandep": null,
+   "pl_trandur": null,
+   "pl_ratror": null,
+   "sy_kepmag": 12.806,
+   "ra": 174.9602543,
+   "dec": 0.603596
+  },
+  {
+   "epic_hostname": "EPIC 201505350",
+   "epic_candname": "EPIC 201505350.02",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 7.9193,
+   "pl_trandep": null,
+   "pl_trandur": null,
+   "pl_ratror": null,
+   "sy_kepmag": 12.806,
+   "ra": 174.9602543,
+   "dec": 0.603596
+  },
+  {
+   "epic_hostname": "EPIC 201505350",
+   "epic_candname": "EPIC 201505350.03",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 2.50827,
+   "pl_trandep": null,
+   "pl_trandur": null,
+   "pl_ratror": 0.01165,
+   "sy_kepmag": 12.806,
+   "ra": 174.9602543,
+   "dec": 0.603596
+  }
+ ]
+}

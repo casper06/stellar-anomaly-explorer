@@ -65,6 +65,7 @@ import {
   SIMBAD_HOSTS,
   KOI_TAP_PROBE_URL,
   TOI_TAP_PROBE_URL,
+  K2_TAP_PROBE_URL,
   mastTapQueryUrl,
   mastConeSearchUrl,
   MAST_CONE_TIMEOUT_MS,
@@ -272,6 +273,44 @@ async function checkToi() {
     if (!(field in row)) throw new Error(`row missing field '${field}'; keys: [${Object.keys(row).join(', ')}]`)
   }
   return `schema OK, 'tid' present`
+}
+
+/**
+ * @description Check 11 — NASA Exoplanet Archive K2 candidates
+ * (`k2pandc`, issue #35 phase 3). One-row TAP probe asserting the
+ * columns /api/k2 parses BY NAME, so a rename surfaces here instead of
+ * silently emptying the K2 counter:
+ *   - `epic_hostname` — the host designation the route parses the EPIC
+ *     id out of. Without it every row drops and the catalog reads 0.
+ *   - `disposition` — spelled-out CONFIRMED/CANDIDATE, not KOI's
+ *     `koi_disposition` nor TOI's `tfopwg_disp`.
+ *   - `default_flag` — the one-row-per-planet selector. If this ever
+ *     stopped filtering, every multi-reference host would multiply.
+ *   - `pl_trandep` + `pl_ratror` — the two depth sources the score
+ *     formula reads, in that priority.
+ *
+ * It also re-asserts the measured UNIT of `pl_trandep`: percent, not
+ * ppm. A silent switch to ppm would not throw anywhere — it would just
+ * make every K2 depth term saturate the 0.3 cap — so the probe checks
+ * that any populated depth stays within the percent domain (≤ 100).
+ */
+async function checkK2Catalog() {
+  const res = await get(K2_TAP_PROBE_URL)
+  const json = await res.json()
+  if (!Array.isArray(json)) throw new Error(`response was not a JSON array (got ${JSON.stringify(json).slice(0, 120)})`)
+  if (json.length === 0) throw new Error('probe returned 0 rows')
+  const row = json[0]
+  for (const field of ['epic_hostname', 'disposition', 'default_flag', 'pl_trandep', 'pl_ratror', 'ra', 'dec']) {
+    if (!(field in row)) throw new Error(`row missing field '${field}'; keys: [${Object.keys(row).join(', ')}]`)
+  }
+  const depth = row['pl_trandep']
+  if (typeof depth === 'number' && Number.isFinite(depth) && depth > 100) {
+    throw new Error(
+      `pl_trandep=${depth} exceeds 100 — the column is documented as PERCENT; ` +
+        'a switch to ppm would silently saturate every K2 depth score',
+    )
+  }
+  return `schema OK, 'epic_hostname' + 'default_flag' present, pl_trandep in percent domain`
 }
 
 /**
@@ -575,17 +614,18 @@ async function checkK2() {
  * any failed.
  */
 async function main() {
-  console.log('External dependency health check — probing 10 live contracts\n')
+  console.log('External dependency health check — probing 11 live contracts\n')
   const results = []
   // Independent checks first, in parallel.
-  const [vizier, koi, toi, simbad, gaia] = await Promise.all([
+  const [vizier, koi, toi, k2cat, simbad, gaia] = await Promise.all([
     runCheck('VizieR (Hipparcos)', checkVizier),
     runCheck('NASA KOI (Kepler)', checkKoi),
     runCheck('NASA TOI (TESS)', checkToi),
+    runCheck('NASA k2pandc (K2 candidates)', checkK2Catalog),
     runCheck('SIMBAD TAP (identity)', checkSimbad),
     runCheck('Gaia DR3 TAP (gaia_source)', checkGaia),
   ])
-  results.push(vizier, koi, toi, simbad, gaia)
+  results.push(vizier, koi, toi, k2cat, simbad, gaia)
   // MAST TAP must run before MAST download (download reuses TAP's segment URL).
   const mastTap = await runCheck('MAST VO-TAP (discovery)', checkMastTap)
   results.push(mastTap)
