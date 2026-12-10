@@ -13,7 +13,7 @@ import type { CatalogStatus } from './starCatalog'
  * (Hipparcos, synthetic fillers) don't come from a survey mission;
  * undefined means "no mission tag".
  */
-export type StarSource = 'Kepler' | 'TESS' | 'Hipparcos'
+export type StarSource = 'Kepler' | 'TESS' | 'K2' | 'Hipparcos'
 
 /**
  * @description A star as represented in the application's UI layer. Mirrors the catalog
@@ -268,6 +268,18 @@ interface AppState {
    */
   toiError: string | null
   /**
+   * @description Number of unique K2 candidate HOST stars loaded from
+   * the NASA Exoplanet Archive `k2pandc` table (issue #35 phase 3).
+   * Mirrors `koiCount` / `toiCount` for the K2 mission. 0 while the K2
+   * fetch is pending or if it failed.
+   */
+  k2Count: number
+  /**
+   * @description Non-null when the K2 catalog fetch failed. Surfaced in
+   * the HUD's K2 counter row the same way `koiError` is for KOI.
+   */
+  k2Error: string | null
+  /**
    * @description What the rendered background sky is (issue #39): `'real'`
    * Hipparcos catalog, `'seeds-only'` (catalog unavailable outside
    * development — only the curated seeds), or `'synthetic'` (catalog
@@ -362,6 +374,8 @@ interface AppState {
   setKoiError: (err: string | null) => void
   setToiCount: (n: number) => void
   setToiError: (err: string | null) => void
+  setK2Count: (n: number) => void
+  setK2Error: (err: string | null) => void
   setCatalogStatus: (status: CatalogStatus) => void
   setAnomalyStars: (stars: Star[]) => void
   setNextAnomalyCursor: (i: number) => void
@@ -430,6 +444,8 @@ export const useStore = create<AppState>((set) => ({
   koiError: null,
   toiCount: 0,
   toiError: null,
+  k2Count: 0,
+  k2Error: null,
   catalogStatus: null,
   anomalyStars: [],
   nextAnomalyCursor: -1,
@@ -474,6 +490,8 @@ export const useStore = create<AppState>((set) => ({
   setKoiError: (err) => set({ koiError: err }),
   setToiCount: (n) => set({ toiCount: n }),
   setToiError: (err) => set({ toiError: err }),
+  setK2Count: (n) => set({ k2Count: n }),
+  setK2Error: (err) => set({ k2Error: err }),
   setCatalogStatus: (status) => set({ catalogStatus: status }),
   setAnomalyStars: (stars) => set({ anomalyStars: stars, nextAnomalyCursor: -1 }),
   setNextAnomalyCursor: (i) => set({ nextAnomalyCursor: i }),

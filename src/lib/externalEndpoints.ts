@@ -10,7 +10,7 @@
  * the plain-Node health-check harness can import it without pulling in the
  * Next.js server bundle.
  *
- * Ten external contracts are represented, matching the ten health checks:
+ * Eleven external contracts are represented, matching the health checks:
  *   1. VizieR (Hipparcos catalog)                → `VIZIER_HOSTS` + `vizierHipUrl()`
  *      — CDS primary, CfA and IDIA mirrors (issue #39).
  *   2. NASA Exoplanet Archive KOI (Kepler)       → `KOI_TAP_URL`
@@ -34,6 +34,8 @@
  *  10. K2 mission light curves (issue #35)      → `mastTapQueryUrl('K2', …)`
  *      + `resolveSegmentDownloadUrl()` on a `mast:K2/` URI, probed at
  *      `K2_HEALTH_PROBE_TARGET`.
+ *  11. NASA Exoplanet Archive K2 candidates     → `K2_TAP_URL`
+ *      — the `k2pandc` table behind /api/k2 (issue #35 phase 3).
  */
 import type { LightcurveMission } from './anomalyDetector'
 
@@ -175,6 +177,55 @@ export const TOI_TAP_PROBE_URL =
   'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' +
   'query=' +
   encodeURIComponent('select top 1 toi,tid,ra,dec,tfopwg_disp,pl_trandep,pl_trandurh,pl_orbper,st_tmag from toi') +
+  '&format=json'
+
+/**
+ * @description Columns `/api/k2` selects from the NASA Exoplanet Archive
+ * `k2pandc` (K2 Planets and Candidates) table. Shared by the production
+ * URL, the health-check probe, and `scripts/capture-k2-fixtures.mjs`, so
+ * a frozen fixture can never be captured against a different column set
+ * than production requests.
+ *
+ * Column facts measured live 2026-12-10 (the VizieR/`tid` lesson: verify
+ * names, never assume them):
+ *   - `epic_hostname` is the HOST designation ("EPIC 211390903");
+ *     `epic_candname` is the per-planet one ("EPIC 211390903.01").
+ *   - `disposition` carries CONFIRMED / CANDIDATE / FALSE POSITIVE /
+ *     REFUTED (not the KOI `koi_disposition` or TOI `tfopwg_disp` names).
+ *   - `default_flag=1` selects the archive's preferred parameter set,
+ *     i.e. exactly one row per planet. Without it the table carries one
+ *     row per published reference and every host multiplies.
+ *   - `pl_trandep` here is in **PERCENT**, NOT ppm as in the `toi`
+ *     table. See `K2_TRANDEP_PERCENT_TO_PPM` in `starCatalog.ts`.
+ */
+export const K2_TAP_COLUMNS =
+  'epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec'
+
+/**
+ * @description NASA Exoplanet Archive TAP URL for the K2 candidate table
+ * (`k2pandc`), restricted to `default_flag=1` (one row per planet) and the
+ * CONFIRMED + CANDIDATE dispositions we surface. ~1,556 rows over ~1,308
+ * distinct EPIC hosts as of 2026-12-10.
+ */
+export const K2_TAP_URL =
+  'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' +
+  'query=' +
+  encodeURIComponent(
+    `select ${K2_TAP_COLUMNS} ` +
+      'from k2pandc ' +
+      "where default_flag=1 and disposition in ('CONFIRMED','CANDIDATE')",
+  ) +
+  '&format=json'
+
+/**
+ * @description A 1-row K2 probe used by the health check — same table and
+ * columns, `select top 1`, so a schema/endpoint change surfaces without
+ * downloading the full candidate table.
+ */
+export const K2_TAP_PROBE_URL =
+  'https://exoplanetarchive.ipac.caltech.edu/TAP/sync?' +
+  'query=' +
+  encodeURIComponent(`select top 1 ${K2_TAP_COLUMNS} from k2pandc`) +
   '&format=json'
 
 /** @description Base of the MAST VO-TAP CAOM synchronous query service. */

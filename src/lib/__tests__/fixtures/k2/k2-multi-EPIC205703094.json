@@ -1,0 +1,47 @@
+{
+ "capturedAt": "2026-12-10T17:54:15.472Z",
+ "mission": "K2",
+ "note": "2 kept + 1 FALSE POSITIVE, one host (filter + dedup)",
+ "adql": "select epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec from k2pandc where default_flag=1 and epic_hostname='EPIC 205703094' order by epic_candname",
+ "rows": [
+  {
+   "epic_hostname": "EPIC 205703094",
+   "epic_candname": "EPIC 205703094.01",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 8.1191,
+   "pl_trandep": null,
+   "pl_trandur": 2.904,
+   "pl_ratror": 0.45,
+   "sy_kepmag": 12.514,
+   "ra": 247.3388942,
+   "dec": -15.6467547
+  },
+  {
+   "epic_hostname": "EPIC 205703094",
+   "epic_candname": "EPIC 205703094.02",
+   "disposition": "CANDIDATE",
+   "default_flag": 1,
+   "pl_orbper": 16.235,
+   "pl_trandep": null,
+   "pl_trandur": 5.904,
+   "pl_ratror": 0.086,
+   "sy_kepmag": 12.514,
+   "ra": 247.3388942,
+   "dec": -15.6467547
+  },
+  {
+   "epic_hostname": "EPIC 205703094",
+   "epic_candname": "EPIC 205703094.03",
+   "disposition": "FALSE POSITIVE",
+   "default_flag": 1,
+   "pl_orbper": 24.9922,
+   "pl_trandep": null,
+   "pl_trandur": 5.208,
+   "pl_ratror": 0.28,
+   "sy_kepmag": 12.514,
+   "ra": 247.3388942,
+   "dec": -15.6467547
+  }
+ ]
+}

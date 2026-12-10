@@ -1,0 +1,21 @@
+{
+ "capturedAt": "2026-12-10T17:54:20.022Z",
+ "mission": "K2",
+ "note": "single CONFIRMED, pl_trandep 1.87 PERCENT (= 18,700 ppm): primary depth path",
+ "adql": "select epic_hostname,epic_candname,disposition,default_flag,pl_orbper,pl_trandep,pl_trandur,pl_ratror,sy_kepmag,ra,dec from k2pandc where default_flag=1 and epic_hostname='EPIC 201862715' order by epic_candname",
+ "rows": [
+  {
+   "epic_hostname": "EPIC 201862715",
+   "epic_candname": "EPIC 201862715.01",
+   "disposition": "CONFIRMED",
+   "default_flag": 1,
+   "pl_orbper": 2.6556777,
+   "pl_trandep": 1.87,
+   "pl_trandur": 2.59584,
+   "pl_ratror": null,
+   "sy_kepmag": 10.247,
+   "ra": 175.9080328,
+   "dec": 6.5637842
+  }
+ ]
+}
